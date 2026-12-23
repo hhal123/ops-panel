@@ -1,0 +1,801 @@
+(function(){
+  const $=id=>document.getElementById(id), statusNames={queued:"排队中",paused:"已暂停",running:"执行中",succeeded:"已完成",needs_attention:"需运营处理",cancelled:"已取消"};
+  let loggedIn=false, shops=[], tasks=[], batches=[], toastTimer, refreshInFlight=false, refreshPending=false, realtimeSource=null, batchesInitialized=false, editingShopId=null, batchStatusFilter="", pendingConfirmAction=null, realtimeRenderTimer=null, realtimeRefreshTimer=null; const realtimeTaskStates=new Map(), realtimeBatches=new Set(), loadedBatchIds=new Set(), batchStates=new Map(); 
+  const esc=value=>String(value??"").replace(/[&<>"']/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[char]));
+  const shopeeSites=["菲律宾","马来西亚","印度尼西亚","泰国","越南"];
+  const siteSelect=$("shop-site");shopeeSites.forEach(site=>{if(!Array.from(siteSelect.options).some(option=>option.value===site)){siteSelect.add(new Option(site,site))}});
+  const CLOUD_URL="https://jhoawxwnwcznlykqjavt.supabase.co", CLOUD_KEY="sb_publishable_bTzehajOFCv0T9_aDezlVQ_R1Hy3jih", CLOUD_SESSION_KEY="ops_cloud_session_v1";
+  const IS_CLOUD_MODE=!["127.0.0.1","localhost"].includes(location.hostname)||new URLSearchParams(location.search).get("cloud")==="1";
+  let cloudWs=null, cloudWsHeartbeat=null, cloudWsRetry=null, cloudWsBackoff=1500;
+  function cloudLoadSession(){
+    for(const store of [localStorage,sessionStorage]){
+      try{const raw=store.getItem(CLOUD_SESSION_KEY);if(raw){const parsed=JSON.parse(raw);if(parsed&&parsed.access_token&&parsed.refresh_token)return parsed}}catch{}
+    }
+    return null;
+  }
+  function cloudSaveSession(session,remember){
+    try{localStorage.removeItem(CLOUD_SESSION_KEY);sessionStorage.removeItem(CLOUD_SESSION_KEY)}catch{}
+    if(!session)return;
+    const target=remember?localStorage:sessionStorage;
+    try{target.setItem(CLOUD_SESSION_KEY,JSON.stringify({...session,remembered:Boolean(remember)}))}catch{}
+  }
+  async function cloudFetch(apiPath,method="GET",payload=null,token=null){
+    const headers={"apikey":CLOUD_KEY,"Accept":"application/json"};
+    if(payload!==null)headers["Content-Type"]="application/json";
+    if(token)headers["Authorization"]="Bearer "+token;
+    const response=await fetch(CLOUD_URL+apiPath,{method,headers,body:payload===null?undefined:JSON.stringify(payload),cache:"no-store"});
+    const text=await response.text();
+    let data=null;
+    try{data=text?JSON.parse(text):null}catch{data={message:text}}
+    if(!response.ok){
+      const msg=(data&&(data.msg||data.message||data.error_description||data.error))||("请求失败（HTTP "+response.status+"）");
+      throw new Error(String(msg));
+    }
+    return data;
+  }
+  async function cloudCheckOperatorRole(userId,accessToken){
+    const rows=await cloudFetch("/rest/v1/ops_profiles?select=role&user_id=eq."+encodeURIComponent(userId)+"&limit=1","GET",null,accessToken);
+    if(!Array.isArray(rows)||!rows.length)throw new Error("账号尚未配置运营角色，请联系管理员授权");
+    if(rows[0].role!=="operator")throw new Error("此账号不是运营账号");
+  }
+  async function cloudEnsureSession(){
+    const current=cloudLoadSession();
+    if(!current)throw new Error("请先登录运营账号");
+    const now=Date.now()/1000;
+    if(current.expires_at&&now<current.expires_at-120)return current;
+    try{
+      const refreshed=await cloudFetch("/auth/v1/token?grant_type=refresh_token","POST",{refresh_token:current.refresh_token});
+      const next={
+        access_token:refreshed.access_token,
+        refresh_token:refreshed.refresh_token||current.refresh_token,
+        expires_at:Math.floor(Date.now()/1000)+Number(refreshed.expires_in||3600),
+        email:(refreshed.user&&refreshed.user.email)||current.email||"",
+        user_id:(refreshed.user&&refreshed.user.id)||current.user_id||"",
+        remembered:Boolean(current.remembered),
+      };
+      cloudSaveSession(next,next.remembered);
+      return next;
+    }catch(error){
+      cloudSaveSession(null,false);
+      throw new Error("登录状态已过期，请先登录运营账号");
+    }
+  }
+  async function cloudRpc(name,params={}){
+    const session=await cloudEnsureSession();
+    return cloudFetch("/rest/v1/rpc/"+name,"POST",params,session.access_token);
+  }
+  async function cloudRequest(path,options={}){
+    const url=new URL(path,"http://ops.local"), p=url.pathname, method=String(options.method||"GET").toUpperCase();
+    const payload=options.body?JSON.parse(options.body):{};
+    if(p==="/v1/app/startup")return {supported:false,enabled:false};
+    if(p==="/v1/pet/event")return {ok:true};
+    if(p==="/v1/pet/settings")return {settings:{enabled:false,sound_enabled:false,auto_hide:true,rules:{}},last_runs:{},task_types:[]};
+    if(p==="/v1/auth/status"){
+      try{const s=await cloudEnsureSession();return {authenticated:true,email:s.email,remembered:Boolean(s.remembered)}}
+      catch{return {authenticated:false,email:"",remembered:true}}
+    }
+    if(p==="/v1/auth/login"&&method==="POST"){
+      const auth=await cloudFetch("/auth/v1/token?grant_type=password","POST",{email:String(payload.email||"").trim(),password:String(payload.password||"")});
+      await cloudCheckOperatorRole(auth.user.id,auth.access_token);
+      const remember=Boolean(payload.remember);
+      const session={
+        access_token:auth.access_token,
+        refresh_token:auth.refresh_token,
+        expires_at:Math.floor(Date.now()/1000)+Number(auth.expires_in||3600),
+        email:(auth.user&&auth.user.email)||String(payload.email||"").trim(),
+        user_id:auth.user.id,
+        remembered:remember,
+      };
+      cloudSaveSession(session,remember);
+      return {authenticated:true,email:session.email,remembered:remember};
+    }
+    if(p==="/v1/auth/logout"&&method==="POST"){cloudSaveSession(null,false);return {ok:true}}
+    if(p==="/v1/dashboard"&&method==="GET")return cloudRpc("ops_get_dashboard",{});
+    if(p==="/v1/batches/results"&&method==="GET"){
+      const ids=(url.searchParams.get("ids")||"").split(",").map(s=>s.trim()).filter(Boolean);
+      if(!ids.length)throw new Error("未指定已完成批次");
+      return {results:await cloudRpc("ops_get_batch_results",{p_batch_ids:ids})};
+    }
+    if(p.startsWith("/v1/batches/")&&p.endsWith("/tasks")&&method==="GET"){
+      const batchId=decodeURIComponent(p.slice("/v1/batches/".length,-"/tasks".length));
+      return cloudRpc("ops_get_batch_tasks",{p_batch_id:batchId});
+    }
+    if(p==="/v1/batches"&&method==="POST")return cloudRpc("ops_create_batch",{p_skus:payload.skus||[],p_shop_ids:payload.shop_ids||[]});
+    if(p==="/v1/bids/batches"&&method==="POST")return cloudRpc("ops_create_bid_batch",{p_shop_ids:payload.shop_ids||[],p_minimum_bid_margin_percent:payload.minimum_bid_margin_percent??10,p_exit_below_margin_percent:payload.exit_below_margin_percent??10,p_require_sales:Boolean(payload.require_sales)});
+    if(p==="/v1/draft-publish/batches"&&method==="POST")return cloudRpc("ops_create_draft_publish_batch",{p_shop_ids:payload.shop_ids||[],p_publish_count:payload.publish_count,p_profit_margin_percent:payload.profit_margin_percent});
+    if(p==="/v1/discount-check/batches"&&method==="POST")return cloudRpc("ops_create_discount_check_batch",{p_shop_ids:payload.shop_ids||[]});
+    if(p==="/v1/erp-loss/batches"&&method==="POST")return cloudRpc("ops_create_erp_loss_batch",{p_shop_ids:payload.shop_ids||[]});
+    if(p==="/v1/infringement-check/batches"&&method==="POST")return cloudRpc("ops_create_infringement_check_batch",{p_shop_ids:payload.shop_ids||[]});
+    if(p.startsWith("/v1/batches/")&&method==="POST"){
+      const parts=p.slice("/v1/batches/".length).split("/");
+      if(parts.length===2&&["pause","resume","cancel"].includes(parts[1])){
+        return cloudRpc("ops_control_tasks",{p_action:parts[1],p_batch_id:decodeURIComponent(parts[0]),p_task_id:null});
+      }
+    }
+    if(p.startsWith("/v1/tasks/")&&method==="POST"){
+      const parts=p.slice("/v1/tasks/".length).split("/");
+      if(parts.length===2&&["pause","resume","cancel"].includes(parts[1])){
+        return cloudRpc("ops_control_tasks",{p_action:parts[1],p_batch_id:null,p_task_id:decodeURIComponent(parts[0])});
+      }
+    }
+    if(p==="/v1/shops"&&method==="POST"){
+      const shop=await cloudRpc("ops_save_shop",{p_name:payload.name||"",p_zhanfu_name:payload.zhanfu_name||"",p_site:payload.site||"菲律宾",p_erp_name:payload.erp_name||"",p_sku_prefix:payload.sku_prefix||""});
+      return {shop};
+    }
+    if(p.startsWith("/v1/shops/")&&method==="POST"){
+      const shopId=decodeURIComponent(p.slice("/v1/shops/".length));
+      const shop=await cloudRpc("ops_update_shop",{p_shop_id:shopId,p_name:payload.name||"",p_zhanfu_name:payload.zhanfu_name||"",p_site:payload.site||"菲律宾",p_erp_name:payload.erp_name||"",p_sku_prefix:payload.sku_prefix||""});
+      return {shop};
+    }
+    if(p.startsWith("/v1/shops/")&&method==="DELETE"){
+      const shopId=decodeURIComponent(p.slice("/v1/shops/".length));
+      const deleted=await cloudRpc("ops_delete_shop",{p_shop_id:shopId});
+      return {deleted:Boolean(deleted)};
+    }
+    throw new Error("云端模式暂不支持该操作："+p);
+  }
+  async function request(path,options={}){if(IS_CLOUD_MODE)return cloudRequest(path,options);const headers={...(options.headers||{})};if(options.body)headers["Content-Type"]="application/json";const response=await fetch(path,{...options,headers,cache:"no-store"});const data=await response.json().catch(()=>({error:"服务响应格式异常"}));if(!response.ok)throw new Error(data.error||"请求失败（HTTP "+response.status+"）");return data}
+  function showToast(message){const node=$("toast");node.textContent=message;node.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>node.classList.remove("show"),3500)}
+  function setupWorkbench(){
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261223-cloud-web";document.head.append(stylesheet);
+    if(IS_CLOUD_MODE){
+      document.body.classList.add("cloud-web-mode");
+      if($("pet-open"))$("pet-open").hidden=true;
+      if($("startup-toggle"))$("startup-toggle").hidden=true;
+    }
+    const sidebar=document.querySelector(".sidebar"),foot=sidebar.querySelector(".sidebar-foot");sidebar.querySelectorAll(".side-link,.side-caption").forEach(node=>node.remove());
+    const navigation='<nav class="workbench-nav" aria-label="主导航"><span class="nav-caption">工作空间</span><a class="side-link" data-view-link="home" href="#home-overview">工作台</a><a class="side-link" data-view-link="create" href="#dispatch">新建任务</a><a class="side-link" data-view-link="history" href="#tasks">任务记录</a><span class="nav-caption nav-caption-secondary">管理</span><a class="side-link" data-view-link="shops" href="#shop-config">配置</a></nav>';
+    sidebar.insertBefore(Object.assign(document.createElement("div"),{innerHTML:navigation}).firstElementChild,foot);
+    const main=document.querySelector(".main-content"),header=main.querySelector(".topbar");document.body.append($("batch-detail-dialog"));const resultDialog=document.createElement("dialog");resultDialog.id="result-detail-dialog";resultDialog.className="result-detail-dialog";resultDialog.setAttribute("aria-labelledby","result-detail-title");resultDialog.innerHTML='<div class="result-detail-shell"><header class="result-detail-header"><div><span class="section-index">执行结果详情</span><h2 id="result-detail-title">结果说明</h2><p id="result-detail-subtitle"></p></div><button class="dialog-close" id="result-detail-close" type="button" aria-label="关闭结果详情">×</button></header><div id="result-detail-status" class="result-detail-status"></div><div id="result-detail-body" class="result-detail-body"><div id="result-detail-rich"></div><details id="result-raw-details" class="result-raw-details"><summary>查看原始结果文本</summary><pre id="result-detail-content" class="result-detail-content"></pre></details></div><div class="result-detail-actions"><button class="secondary-button" id="result-detail-copy" type="button">复制详情</button><button class="primary-button" id="result-detail-done" type="button">关闭</button></div></div>';document.body.append(resultDialog);
+    header.insertAdjacentHTML("afterend",'<section class="workbench-home" id="home-overview"><div class="home-heading"><div><span class="home-kicker">运营计划</span><h2>选择计划并开始处理</h2><p>选择下方计划，填写任务信息后提交即可。</p></div></div><div class="home-dashboard-grid"><section class="card home-panel home-recent-panel"><div class="home-panel-heading"><h3>最近任务</h3><button class="text-link" type="button" data-view-link="history">查看近 3 天批次 →</button></div><div id="home-recent" class="home-list"></div></section></div></section>');
+    const metrics=main.querySelector(".metrics");metrics.hidden=true;const dashboard=$("home-overview").querySelector(".home-dashboard-grid");dashboard.prepend(main.querySelector("#dispatch"));dashboard.append($("home-overview").querySelector(".home-recent-panel"));
+    const mobile=document.createElement("nav");mobile.className="mobile-workbench-nav";mobile.setAttribute("aria-label","主导航");mobile.innerHTML='<a data-view-link="home" href="#home-overview"><span>⌂</span>工作台</a><a data-view-link="create" href="#dispatch"><span>＋</span>新建任务</a><a data-view-link="history" href="#tasks"><span>▤</span>任务记录</a><a data-view-link="shops" href="#shop-config"><span>⚙</span>配置</a>';document.body.append(mobile);
+    document.body.dataset.view="home";header.querySelector(".eyebrow").textContent="运营工作台 / 工作台";header.querySelector("h1").textContent="工作台";document.querySelectorAll('[data-view-link="home"]').forEach(item=>item.classList.add("active"));document.querySelectorAll(".metric-card").forEach((card,index)=>{card.tabIndex=0;card.setAttribute("role","button");card.addEventListener("click",()=>document.querySelector('.workbench-nav [data-view-link="history"]')?.click());card.addEventListener("keydown",event=>{if(event.key==="Enter"||event.key===" "){event.preventDefault();card.click()}})});
+    document.addEventListener("click",event=>{const link=event.target.closest("[data-view-link]");if(!link)return;event.preventDefault();event.stopImmediatePropagation();const view=link.dataset.viewLink;document.body.dataset.view=view;$("shop-config").hidden=view!=="shops";document.querySelectorAll("[data-view-link]").forEach(item=>item.classList.toggle("active",item.dataset.viewLink===view));const titles={home:["运营工作台 / 工作台","工作台"],create:["我的任务 / 新建任务","新建任务"],history:["我的任务 / 近 3 天批次","近 3 天任务批次"],shops:["配置中心 / 店铺配置","配置"]};const [crumb,title]=titles[view]||titles.home;header.querySelector(".eyebrow").textContent=crumb;header.querySelector("h1").textContent=title;if(view==="shops")renderShopConfig();window.scrollTo({top:0,behavior:"smooth"})},true);
+  }
+  const taskTypeNames={product_link_assignment:"产品链接分配",shopee_bid_adjustment:"Shopee 竞价调整",draft_box_publish:"采集箱自动上架",shop_discount_check:"检查店铺折扣",erp_loss_order:"ERP 亏损单处理",infringement_check:"侵权商品排查"};
+  const taskTypeDisplay=value=>taskTypeNames[value]||String(value||"产品链接分配");
+  function batchStateInfo(batch){const queued=Number(batch.queued||0),paused=Number(batch.paused||0),running=Number(batch.running||0),succeeded=Number(batch.succeeded||0),attention=Number(batch.needs_attention||0),cancelled=Number(batch.cancelled||0);if(batch.is_complete){if(attention)return{label:"需处理",cls:"attention"};if(!succeeded&&cancelled)return{label:"已取消",cls:"cancelled"};return{label:"已完成",cls:"complete"}}if(running)return{label:paused?"执行中·部分暂停":"执行中",cls:"running"};if(queued)return{label:paused?"排队中·部分暂停":"排队中",cls:"queued"};if(paused)return{label:"已暂停",cls:"paused"};return{label:"排队中",cls:"queued"}}
+  function renderHome(){const recent=batches.slice(0,3);const row=batch=>{const type=taskTypeDisplay(batch.task_type),info=batchStateInfo(batch),done=Number(batch.succeeded||0)+Number(batch.needs_attention||0)+Number(batch.cancelled||0),total=Number(batch.total||0);return '<button class="home-task-row" type="button" data-batch-id="'+esc(batch.batch_id)+'" aria-label="查看 '+esc(type)+' 批次详情"><span class="home-task-state '+info.cls+'"></span><span class="home-task-copy"><strong>'+esc(type)+' · '+esc(String(batch.batch_id||"").slice(0,10))+'</strong><small>'+esc(formatDate(batch.created_at))+' · '+done+' / '+total+' 项已处理</small></span><span class="status '+esc(info.cls)+'">'+esc(info.label)+'</span></button>'};const latest=$("home-recent");if(latest)latest.innerHTML=recent.length?recent.map(row).join(""):'<p class="home-empty">还没有任务，创建一个任务开始处理。</p>';}
+  function updateShopSelectAllState(){const button=$("shop-select-all");if(!button)return;const enabled=Array.from(document.querySelectorAll('#shop-list input[name="shop"]:not(:disabled)'));const checkedCount=enabled.filter(input=>input.checked).length;const allSelected=enabled.length>0&&checkedCount===enabled.length;button.disabled=!enabled.length;button.setAttribute("aria-pressed",String(allSelected));button.textContent=!enabled.length?"全选":allSelected?"取消全选（"+checkedCount+"/"+enabled.length+"）":checkedCount?"全选（已选 "+checkedCount+"/"+enabled.length+"）":"全选（"+enabled.length+"）"}
+  function renderShops(){const box=$("shop-list"),selected=new Set(Array.from(box.querySelectorAll('input[name="shop"]:checked'),input=>input.value)),taskType=$("task-type").value,bidding=taskType==="shopee_bid_adjustment",draftPublish=taskType==="draft_box_publish",discountCheck=taskType==="shop_discount_check",erpLoss=taskType==="erp_loss_order",infringeCheck=taskType==="infringement_check";if(!shops.length){box.innerHTML='<div class="shop-empty">暂无已配置店铺，请到“店铺配置”添加。</div>';updateShopSelectAllState();return}box.innerHTML=shops.map(shop=>{const missingZhanfu=!String(shop.zhanfu_name||"").trim(),missingPrefix=!String(shop.sku_prefix||"").trim(),missingErp=!String(shop.erp_name||"").trim(),disabled=((bidding||infringeCheck)&&missingZhanfu)||(draftPublish&&missingPrefix)||(erpLoss&&missingErp),stateText=draftPublish?(missingPrefix?"待配置 SKU 前缀":"前缀 "+String(shop.sku_prefix||"").trim()):discountCheck?((shop.site||"菲律宾")==="越南"?"默认 34% OFF":"默认 53% OFF"):erpLoss?(missingErp?"待配置 ERP 店铺名":"ERP "+String(shop.erp_name||"").trim()):(missingZhanfu?"待配置战斧店铺名":"已配置");return '<label class="shop-chip shop-select-row'+(disabled?' shop-chip-unmapped':'')+'"><input type="checkbox" name="shop" value="'+esc(shop.id)+'"'+(selected.has(String(shop.id))&&!disabled?' checked':'')+(disabled?' disabled':'')+'><span class="shop-select-name">'+esc(shop.name)+'</span><span class="shop-select-site">'+esc(shop.site||"菲律宾")+'</span><span class="shop-select-state">'+esc(stateText)+'</span></label>'}).join("");updateShopSelectAllState();renderShopConfig()}
+  function renderShopConfig(){const box=$("shop-config-list");if(!box)return;if(!shops.length){box.innerHTML='<div class="shop-empty">还没有店铺配置。</div>';return}box.innerHTML='<div class="shop-config-table"><div class="shop-config-row shop-config-header"><span>店铺名称</span><span>站点</span><span>SKU 前缀</span><span>战斧店铺名</span><span>ERP 店铺名</span><span>操作</span></div>'+shops.map(shop=>'<div class="shop-config-row"><strong>'+esc(shop.name)+'</strong><span>'+esc(shop.site||"菲律宾")+'</span><span>'+esc(shop.sku_prefix||"未配置")+'</span><span>'+esc(shop.zhanfu_name||"未配置")+'</span><span>'+esc(shop.erp_name||"—")+'</span><span class="shop-config-actions"><button type="button" data-edit-shop="'+esc(shop.id)+'">编辑</button><button type="button" class="danger-button" data-delete-shop="'+esc(shop.id)+'">删除</button></span></div>').join("")+'</div>'}
+  function openShopEditor(shop){editingShopId=shop?String(shop.id):null;$("shop-name").value=shop?.name||"";$("shop-zhanfu-name").value=shop?.zhanfu_name||"";$("shop-site").value=shop?.site||"菲律宾";$("shop-sku-prefix").value=shop?.sku_prefix||"";$("shop-erp-name").value=shop?.erp_name||"";let title=$("shop-editor-title");if(!title){title=document.createElement("div");title.id="shop-editor-title";title.style.cssText="grid-column:1/-1;color:#385274;font-size:14px;font-weight:700";$("add-shop-row").prepend(title)}title.textContent=editingShopId?"修改店铺配置":"添加店铺配置";$("shop-save").textContent=editingShopId?"保存修改":"保存";$("add-shop-row").hidden=false;$("shop-name").focus()}
+  function closeShopEditor(){$("add-shop-row").hidden=true;$("shop-name").value="";$("shop-zhanfu-name").value="";$("shop-site").value="菲律宾";$("shop-sku-prefix").value="";$("shop-erp-name").value="";editingShopId=null;$("shop-save").textContent="保存"}
+  function openShopDeleteDialog(shop){deletingShop=shop;$("delete-shop-dialog").dataset.shopId=String(shop.id);$("delete-shop-name").textContent=shop.name;$("delete-shop-error").textContent="";$("delete-shop-confirm").disabled=false;$("delete-shop-confirm").textContent="删除店铺";$("delete-shop-dialog").showModal();$("delete-shop-cancel").focus()}
+  const RECENT_RECORD_DAYS=3;
+  function isWithinRecentDays(value, days=RECENT_RECORD_DAYS, now=new Date()){
+    const date=new Date(value);
+    if(Number.isNaN(date.getTime()))return false;
+    const start=new Date(now.getFullYear(),now.getMonth(),now.getDate()-(days-1));
+    return date>=start;
+  }
+  function recentBatches(){return batches.filter(batch=>!batch.is_complete||isWithinRecentDays(batch.created_at))}
+  function parseTaskResult(task){
+    const type=String((task&&task.task_type)||""), msg=String((task&&task.message)||"").trim(), status=String((task&&task.status)||"");
+    const out={pills:[],kpis:[],callout:null,table:null,checklist:[],structured:false};
+    if(!msg)return out;
+    if(type==="shopee_bid_adjustment"){
+      const bidOk=msg.match(/竞价提名结果[：:]\s*成功\s*(\d+)\s*个[，,]?\s*失败\s*(\d+)\s*个/);
+      const cand=msg.match(/竞价候选文件\s*(\d+)\s*个[；;]?\s*退出候选\s*(\d+)\s*个/);
+      const lock24=msg.match(/暂不可退出[^\d]*(\d+)\s*个/);
+      const items=[];
+      const itemRe=/(\d{6,})\s*[：:]\s*([^；;\n]+)/g;
+      let m;
+      while((m=itemRe.exec(msg))!==null){
+        const id=m[1], raw=m[2].trim();
+        let badge="已处理", tone="info", detail=raw;
+        const paren=raw.match(/^([^（(]+)[（(]([^）)]+)[）)]$/);
+        if(/^失败/.test(raw)){badge="失败";tone="err";detail=raw.replace(/^失败[：:]?\s*/,"")}
+        else if(/暂不可退出|24\s*小时/.test(raw)){badge="暂不可退出";tone="warn";detail=paren?paren[2]:raw}
+        else if(/^已退出/.test(raw)){badge="已退出";tone="ok";detail=paren?paren[2]:"退出成功"}
+        else if(/未低于|销售额|跳过/.test(raw)){badge="已跳过";tone="muted";detail=raw}
+        else if(paren){badge=paren[1].trim();detail=paren[2].trim()}
+        items.push({id,badge,tone,detail});
+      }
+      if(bidOk||cand||items.length){
+        out.structured=true;
+        const okN=bidOk?Number(bidOk[1]):0, failN=bidOk?Number(bidOk[2]):0;
+        const exitedN=items.filter(x=>x.tone==="ok").length;
+        const errN=items.filter(x=>x.tone==="err").length;
+        const warnN=items.filter(x=>x.tone==="warn").length+(lock24&&!items.some(x=>x.tone==="warn")?Number(lock24[1]):0);
+        if(bidOk)out.kpis.push({label:"竞价提名成功",value:okN,tone:okN>0?"ok":""},{label:"提名失败",value:failN,tone:failN>0?"err":""});
+        else if(cand)out.kpis.push({label:"竞价候选文件",value:cand[1]+" 个",tone:Number(cand[1])>0?"info":""});
+        out.kpis.push({label:"已退出低利润",value:items.length?exitedN:(cand?Number(cand[2]):0),tone:exitedN>0?"info":""});
+        if(errN>0||warnN>0)out.kpis.push({label:errN>0?"退出失败":"暂不可退出",value:errN>0?errN:warnN,tone:errN>0?"err":"warn"});
+        else out.kpis.push({label:"退出异常",value:0,tone:"ok"});
+        if(bidOk)out.pills.push({text:"提名成功 "+okN,tone:okN>0?"ok":""});
+        if(failN>0)out.pills.push({text:"提名失败 "+failN,tone:"err"});
+        if(exitedN>0)out.pills.push({text:"已退出 "+exitedN,tone:"info"});
+        if(warnN>0)out.pills.push({text:"暂不可退 "+warnN,tone:"warn"});
+        if(errN>0)out.pills.push({text:"异常 "+errN,tone:"err"});
+        if(!out.pills.length&&cand)out.pills.push({text:"候选文件 "+cand[1]+" 个",tone:"info"});
+        if(items.length){
+          out.table={
+            title:"低利润规格退出明细（共 "+items.length+" 条）",
+            copyLabel:"复制全部规格 ID",
+            copyText:items.map(x=>x.id).join("\n"),
+            headers:["#","规格 ID（点按复制）","结果","说明"],
+            rows:items.map((x,i)=>[String(i+1),{code:x.id},{pill:x.badge,tone:x.tone},x.detail]),
+          };
+        }
+        return out;
+      }
+    }
+    if(type==="infringement_check"){
+      const scan=msg.match(/共排查\s*(\d+)\s*个在线商品（(\d+)\s*条规格/);
+      const hits=[];
+      const hitRe=/商品ID:\s*([^\s|]+)\s*\|\s*商品货号:\s*([^|\n]+?)\s*\|\s*命中侵权SKU:\s*([^\n]+)/g;
+      let m;
+      while((m=hitRe.exec(msg))!==null)hits.push({pid:m[1].trim(),sku:m[2].trim(),matched:m[3].trim()});
+      if(scan||hits.length||/未发现侵权商品/.test(msg)){
+        out.structured=true;
+        if(scan)out.kpis.push({label:"排查在线商品",value:scan[1],tone:"info"},{label:"扫描规格数",value:scan[2],tone:""});
+        out.kpis.push({label:"命中疑似侵权",value:hits.length,tone:hits.length>0?"err":"ok"});
+        if(scan)out.pills.push({text:"排查 "+scan[1]+" 商品",tone:"info"});
+        out.pills.push(hits.length>0?{text:"命中侵权 "+hits.length+" 个",tone:"err"}:{text:"未发现侵权",tone:"ok"});
+        if(hits.length){
+          out.table={
+            title:"疑似侵权商品清单（共 "+hits.length+" 个，同商品 ID 已去重）",
+            copyLabel:"一键复制全部商品 ID",
+            copyText:hits.map(x=>x.pid).join("\n"),
+            headers:["#","商品 ID（点按复制）","商品货号","命中侵权 SKU"],
+            rows:hits.map((x,i)=>[String(i+1),{code:x.pid},x.sku,{pill:x.matched,tone:"err"}]),
+          };
+        }else{
+          out.callout={tone:"ok",text:"本次排查的在线商品均未命中侵权库 SKU，可放心继续售卖。"};
+        }
+        return out;
+      }
+    }
+    if(type==="erp_loss_order"){
+      const pg=msg.match(/共扫描\s*(\d+)\s*页/), cf=msg.match(/本次确认亏损单\s*(\d+)\s*单/), sk=msg.match(/跳过非亏本异常单\s*(\d+)\s*单/), td=msg.match(/今日累计亏损单\s*(\d+)\s*单/);
+      const excSec=msg.match(/今日累计\s*≥\s*(\d+)\s*单亏损的\s*Item ID[^：:]*[：:](.+)$/);
+      const excItems=[];
+      if(excSec){
+        excSec[2].split(/[；;]/).forEach(seg=>{
+          const r=seg.trim().match(/^(\d{5,})[（(]\s*(\d+)\s*单[，,]?\s*(?:状态[：:]?\s*)?([^）)]*)[）)]/);
+          if(r)excItems.push({id:r[1],count:r[2],state:(r[3]||"—").trim()});
+        });
+      }
+      if(pg||cf||td||excItems.length){
+        out.structured=true;
+        if(pg)out.kpis.push({label:"扫描页数",value:pg[1]+" 页",tone:""});
+        if(cf)out.kpis.push({label:"本次确认亏本",value:cf[1]+" 单",tone:Number(cf[1])>0?"info":""});
+        if(sk)out.kpis.push({label:"跳过非亏本异常",value:sk[1]+" 单",tone:"warn"});
+        if(td)out.kpis.push({label:"今日累计亏损",value:td[1]+" 单",tone:excItems.length?"warn":"ok"});
+        if(cf)out.pills.push({text:"确认亏本 "+cf[1]+" 单",tone:"info"});
+        if(td)out.pills.push({text:"今日累计 "+td[1]+" 单",tone:""});
+        out.pills.push(excItems.length?{text:"超 5 单商品 "+excItems.length+" 个",tone:"err"}:{text:"无超标商品",tone:"ok"});
+        if(excItems.length){
+          out.table={
+            title:"今日累计 ≥ "+(excSec?excSec[1]:"5")+" 单亏损商品（需运营核查）",
+            copyLabel:"复制超标 Item ID",
+            copyText:excItems.map(x=>x.id).join("\n"),
+            headers:["#","Item ID（点按复制）","今日亏损单数","商品状态"],
+            rows:excItems.map((x,i)=>[String(i+1),{code:x.id},{pill:x.count+" 单",tone:"err"},{pill:x.state||"—",tone:"warn"}]),
+          };
+        }else{
+          out.callout={tone:"ok",text:"今日暂无累计 ≥ 5 单亏损的商品，无需额外清理。"};
+        }
+        return out;
+      }
+    }
+    if(type==="shop_discount_check"){
+      const valid=msg.match(/当前有效折扣活动(?:已达)?\s*(\d+)(?:\/(\d+))?\s*条/);
+      const fixed=msg.match(/(?:已)?修复自动延续\s*(\d+)\s*条/);
+      const created=msg.match(/新建活动\s*(\d+)\s*条/);
+      const copied=msg.match(/复制补齐\s*(\d+)\s*条/);
+      if(valid||fixed||created||copied){
+        out.structured=true;
+        if(valid)out.kpis.push({label:"有效折扣 (<700)",value:valid[2]?valid[1]+" / "+valid[2]:valid[1]+" 条",tone:valid[2]&&Number(valid[1])<Number(valid[2])?"warn":"ok"});
+        out.kpis.push({label:"修复自动延续",value:(fixed?fixed[1]:"0")+" 条",tone:fixed?"info":""});
+        out.kpis.push({label:"新建活动",value:(created?created[1]:"0")+" 条",tone:created?"ok":""});
+        out.kpis.push({label:"复制补齐",value:(copied?copied[1]:"0")+" 条",tone:copied?"ok":""});
+        if(valid)out.pills.push({text:"有效活动 "+valid[1]+" 条",tone:valid[2]&&Number(valid[1])<Number(valid[2])?"warn":"ok"});
+        if(fixed)out.pills.push({text:"修复续期 "+fixed[1],tone:"info"});
+        if(created)out.pills.push({text:"新建 "+created[1],tone:"ok"});
+        if(copied)out.pills.push({text:"复制 "+copied[1],tone:"ok"});
+        const segs=msg.split(/[；;。]+/).map(s=>s.trim()).filter(Boolean);
+        out.checklist=segs.map(text=>({text,tone:/失败|异常|未找到|不足/.test(text)?"err":/跳过|提示/.test(text)?"warn":"ok"}));
+        if(out.checklist.some(c=>c.tone==="err"))out.pills.push({text:"有异常项",tone:"err"});
+        return out;
+      }
+    }
+    if(type==="draft_box_publish"){
+      const tgt=msg.match(/目标\s*(\d+)\s*条/), pub=msg.match(/(?:实际)?已提交发布\s*(\d+)(?:\/(\d+))?\s*条/), pfx=msg.match(/前缀\s*([^，,）)]+)/), mgn=msg.match(/利润率\s*([\d.]+%)/), skp=msg.match(/跳过\s*(\d+)\s*条/);
+      if(tgt||pub){
+        out.structured=true;
+        const pubN=pub?Number(pub[1]):0, tgtN=tgt?Number(tgt[1]):(pub&&pub[2]?Number(pub[2]):0);
+        out.kpis.push({label:"已提交发布 / 目标",value:pubN+(tgtN?" / "+tgtN:" 条"),tone:pubN>0&&(!tgtN||pubN>=tgtN)?"ok":pubN>0?"info":"err"});
+        if(pfx)out.kpis.push({label:"SKU 前缀",value:pfx[1].trim(),tone:""});
+        if(mgn)out.kpis.push({label:"目标利润率",value:mgn[1],tone:""});
+        if(skp)out.kpis.push({label:"跳过条数",value:skp[1]+" 条",tone:"warn"});
+        out.pills.push({text:"已上架 "+pubN+(tgtN?"/"+tgtN:"")+" 条",tone:pubN>0?"ok":"err"});
+        if(skp)out.pills.push({text:"跳过 "+skp[1]+" 条",tone:"warn"});
+        const segs=msg.split(/[；;。]+/).map(s=>s.trim()).filter(Boolean);
+        out.checklist=segs.map(text=>({text,tone:/失效|未找到|未检测|上限|停止|失败|跳过/.test(text)?(status==="needs_attention"?"err":"warn"):"ok"}));
+        return out;
+      }
+    }
+    // Generic structured callout for errors / simple completions
+    out.callout={tone:status==="succeeded"?"ok":status==="needs_attention"?"err":status==="cancelled"?"warn":"info",text:msg};
+    return out;
+  }
+  function renderInlineResultCell(task){
+    const msg=String(task.message||""), parsed=parseTaskResult(task);
+    if(parsed.pills.length){
+      const pillsHtml=parsed.pills.slice(0,4).map(p=>'<span class="result-inline-pill '+(p.tone||"")+'">'+esc(p.text)+'</span>').join("");
+      return '<div class="result-inline-pills">'+pillsHtml+'</div><span class="result-more-link">查看明细 →</span>';
+    }
+    const summary=msg.length>72?msg.slice(0,72)+"…":msg;
+    return '<div class="result-inline-text">'+esc(summary||"暂无说明")+'</div><span class="result-more-link">查看详情</span>';
+  }
+  function renderRichResultBody(task){
+    const parsed=parseTaskResult(task), parts=[];
+    if(parsed.kpis.length){
+      parts.push('<div class="result-kpi-grid">'+parsed.kpis.map(k=>'<div class="result-kpi-card '+(k.tone||"")+'"><span>'+esc(k.label)+'</span><strong>'+esc(String(k.value))+'</strong></div>').join("")+'</div>');
+    }
+    if(parsed.callout){
+      parts.push('<div class="result-callout '+(parsed.callout.tone||"")+'">'+esc(parsed.callout.text)+'</div>');
+    }
+    if(parsed.table){
+      const t=parsed.table;
+      const headHtml='<tr>'+t.headers.map(h=>'<th>'+esc(h)+'</th>').join("")+'</tr>';
+      const bodyHtml=t.rows.map(r=>'<tr>'+r.map(cell=>{
+        if(cell&&typeof cell==="object"&&cell.code)return '<td><button class="result-code-btn" type="button" data-copy-text="'+esc(cell.code)+'" title="点击复制">'+esc(cell.code)+'</button></td>';
+        if(cell&&typeof cell==="object"&&cell.pill)return '<td><span class="result-inline-pill '+(cell.tone||"")+'">'+esc(cell.pill)+'</span></td>';
+        return '<td>'+esc(String(cell??""))+'</td>';
+      }).join("")+'</tr>').join("");
+      parts.push('<section class="result-section"><div class="result-section-head"><h3>'+esc(t.title)+'</h3>'+(t.copyText?'<button class="result-mini-btn" type="button" data-copy-text="'+esc(t.copyText)+'">'+esc(t.copyLabel||"一键复制")+'</button>':'')+'</div><div class="result-table-wrap"><table class="result-table"><thead>'+headHtml+'</thead><tbody>'+bodyHtml+'</tbody></table></div></section>');
+    }
+    if(parsed.checklist.length){
+      parts.push('<section class="result-section"><div class="result-section-head"><h3>执行要点明细</h3></div><ul class="result-checklist">'+parsed.checklist.map(item=>'<li><span class="result-check-dot '+(item.tone||"ok")+'">'+(item.tone==="err"?"!":item.tone==="warn"?"·":"✓")+'</span><span>'+esc(item.text)+'</span></li>').join("")+'</ul></section>');
+    }
+    return {html:parts.join(""),structured:parsed.structured};
+  }
+  function openResultDetails(taskId){
+    const task=tasks.find(item=>String(item.id)===String(taskId));if(!task)return;
+    const dialog=$("result-detail-dialog"),message=String(task.message||"暂无结果说明"),sku=task.sku||taskTypeDisplay(task.task_type);
+    $("result-detail-title").textContent=sku;
+    $("result-detail-subtitle").textContent=(task.shop_name||"未知店铺")+" · "+formatDate(task.updated_at);
+    $("result-detail-status").innerHTML='<span class="status '+esc(task.status)+'">'+esc(statusNames[task.status]||task.status)+'</span>';
+    const rich=renderRichResultBody(task);
+    $("result-detail-rich").innerHTML=rich.html;
+    $("result-detail-content").textContent=message;
+    const rawBox=$("result-raw-details");if(rawBox){rawBox.open=false;rawBox.hidden=!rich.structured&&message.length<120}
+    dialog.dataset.message=message;dialog.showModal();
+  }
+  function renderBatchControlButtons(batch, prefix=""){
+    if(!batch||batch.is_complete)return "";
+    const parts=[], queued=Number(batch.queued||0), paused=Number(batch.paused||0), running=Number(batch.running||0), bid=esc(batch.batch_id);
+    if(queued>0)parts.push('<button class="ctrl-btn ctrl-pause" type="button" data-batch-action="pause" data-target-batch-id="'+bid+'">'+esc(prefix?prefix+"暂停":"暂停")+'</button>');
+    if(paused>0)parts.push('<button class="ctrl-btn ctrl-resume" type="button" data-batch-action="resume" data-target-batch-id="'+bid+'">'+esc(prefix?prefix+"继续":"继续")+'</button>');
+    parts.push('<button class="ctrl-btn ctrl-cancel" type="button" data-batch-action="cancel" data-target-batch-id="'+bid+'" data-has-running="'+(running>0?"1":"0")+'">'+esc(prefix?prefix+"取消":"取消")+'</button>');
+    return parts.join("");
+  }
+  function renderRowControlButtons(task){
+    const tid=esc(task.id), st=task.status;
+    if(st==="queued")return '<div class="row-actions"><button class="ctrl-btn ctrl-pause" type="button" data-task-action="pause" data-target-task-id="'+tid+'">暂停</button><button class="ctrl-btn ctrl-cancel" type="button" data-task-action="cancel" data-target-task-id="'+tid+'" data-is-running="0">取消</button></div>';
+    if(st==="paused")return '<div class="row-actions"><button class="ctrl-btn ctrl-resume" type="button" data-task-action="resume" data-target-task-id="'+tid+'">继续</button><button class="ctrl-btn ctrl-cancel" type="button" data-task-action="cancel" data-target-task-id="'+tid+'" data-is-running="0">取消</button></div>';
+    if(st==="running")return '<div class="row-actions"><button class="ctrl-btn ctrl-cancel" type="button" data-task-action="cancel" data-target-task-id="'+tid+'" data-is-running="1">强停取消</button></div>';
+    return '<span class="row-action-muted">—</span>';
+  }
+  async function loadBatchTasks(batchId, force=false){
+    if(!force&&loadedBatchIds.has(batchId))return;
+    const detail=await request("/v1/batches/"+encodeURIComponent(batchId)+"/tasks");
+    const taskById=new Map(tasks.map(task=>[task.id,task]));
+    for(const task of detail.tasks||[])taskById.set(task.id,task);
+    tasks=[...taskById.values()];
+    loadedBatchIds.add(batchId);
+  }
+  function formatControlFeedback(action, result, isBatch){
+    const affected=Number(result?.affected_count||0), runningKept=Number(result?.running_kept||0), cancelledRunning=Number(result?.cancelled_running||0), scope=isBatch?"批次":"任务";
+    if(action==="pause"){
+      if(affected>0&&runningKept>0)return "已暂停 "+affected+" 条排队任务；"+runningKept+" 条执行中任务将在本条完成后停下";
+      if(affected>0)return "已暂停 "+affected+" 条排队任务";
+      if(runningKept>0)return "当前任务正在执行中，做完本条后将自动停下";
+      return "没有可暂停的排队中"+scope;
+    }
+    if(action==="resume")return affected>0?"已恢复 "+affected+" 条暂停任务继续排队":"没有可继续的已暂停"+scope;
+    if(affected>0&&cancelledRunning>0)return "已取消 "+affected+" 条任务，已向执行端发送立即强停指令（"+cancelledRunning+" 条执行中）";
+    if(affected>0)return "已取消 "+affected+" 条任务";
+    return "没有可取消的未完成"+scope;
+  }
+  async function executeControlAction(kind, id, action){
+    const endpoint=kind==="batch"?"/v1/batches/"+encodeURIComponent(id)+"/"+action:"/v1/tasks/"+encodeURIComponent(id)+"/"+action;
+    const result=await request(endpoint,{method:"POST",body:"{}"});
+    showToast(formatControlFeedback(action,result,kind==="batch"));
+    const dialog=$("batch-detail-dialog"), openBatchId=dialog&&dialog.open?dialog.dataset.batchId:"";
+    if(kind==="batch")loadedBatchIds.delete(id);
+    if(openBatchId)loadedBatchIds.delete(openBatchId);
+    await refresh();
+    if(openBatchId){try{await loadBatchTasks(openBatchId,true);const current=batches.find(item=>item.batch_id===openBatchId);if(current&&dialog.open&&dialog.dataset.batchId===openBatchId)renderBatchDetails(current)}catch{}}
+  }
+  function openConfirmActionDialog(title, message, okLabel, onConfirm){
+    pendingConfirmAction=onConfirm;
+    $("confirm-action-title").textContent=title;
+    $("confirm-action-message").textContent=message;
+    $("confirm-action-ok").textContent=okLabel||"确定取消";
+    $("confirm-action-ok").disabled=false;
+    $("confirm-action-dialog").showModal();
+  }
+  function renderBatchDetails(batch){
+    const dialog=$("batch-detail-dialog"),items=tasks.filter(task=>task.batch_id===batch.batch_id),filteredItems=batchStatusFilter?items.filter(task=>task.status===batchStatusFilter):items,total=Number(batch.total||0),paused=Number(batch.paused||0),cancelled=Number(batch.cancelled||0),processed=Math.min(total,Number(batch.succeeded||0)+Number(batch.needs_attention||0)+cancelled),progress=total?Math.min(100,Math.round(processed*100/total)):0;
+    const info=batchStateInfo(batch);
+    $("batch-detail-title").textContent=taskTypeDisplay(batch.task_type)+"批次";
+    $("batch-detail-subtitle").textContent="批次 "+String(batch.batch_id||"").slice(0,12)+" · "+formatDate(batch.created_at);
+    const ctrlHost=$("batch-detail-controls");if(ctrlHost)ctrlHost.innerHTML=renderBatchControlButtons(batch,"整批");
+    $("batch-detail-state").innerHTML='<span class="batch-state '+info.cls+'">'+esc(info.label)+'</span>';
+    let statsHtml='<button class="batch-detail-stat-filter'+(!batchStatusFilter?' active':'')+'" type="button" data-batch-filter="all" aria-label="显示全部任务" aria-pressed="'+String(!batchStatusFilter)+'"><span>总任务</span><strong>'+total+'</strong></button><button class="batch-detail-stat-filter'+(batchStatusFilter==='queued'?' active':'')+'" type="button" data-batch-filter="queued" aria-label="筛选排队中任务" aria-pressed="'+String(batchStatusFilter==='queued')+'"><span>排队中</span><strong>'+Number(batch.queued||0)+'</strong></button>';
+    if(paused>0||batchStatusFilter==="paused")statsHtml+='<button class="batch-detail-stat-filter'+(batchStatusFilter==='paused'?' active':'')+'" type="button" data-batch-filter="paused" aria-label="筛选已暂停任务" aria-pressed="'+String(batchStatusFilter==='paused')+'"><span>已暂停</span><strong>'+paused+'</strong></button>';
+    statsHtml+='<button class="batch-detail-stat-filter'+(batchStatusFilter==='running'?' active':'')+'" type="button" data-batch-filter="running" aria-label="筛选执行中任务" aria-pressed="'+String(batchStatusFilter==='running')+'"><span>执行中</span><strong>'+Number(batch.running||0)+'</strong></button><button class="batch-detail-stat-filter'+(batchStatusFilter==='succeeded'?' active':'')+'" type="button" data-batch-filter="succeeded" aria-label="筛选已完成任务" aria-pressed="'+String(batchStatusFilter==='succeeded')+'"><span>已完成</span><strong>'+Number(batch.succeeded||0)+'</strong></button><button class="batch-detail-stat-filter'+(batchStatusFilter==='needs_attention'?' active':'')+'" type="button" data-batch-filter="needs_attention" aria-label="筛选需处理任务" aria-pressed="'+String(batchStatusFilter==='needs_attention')+'"><span>需处理</span><strong>'+Number(batch.needs_attention||0)+'</strong></button>';
+    if(cancelled>0||batchStatusFilter==="cancelled")statsHtml+='<button class="batch-detail-stat-filter'+(batchStatusFilter==='cancelled'?' active':'')+'" type="button" data-batch-filter="cancelled" aria-label="筛选已取消任务" aria-pressed="'+String(batchStatusFilter==='cancelled')+'"><span>已取消</span><strong>'+cancelled+'</strong></button>';
+    statsHtml+='<div><span>完成进度</span><strong>'+progress+'%</strong></div>';
+    $("batch-detail-stats").innerHTML=statsHtml;
+    const content=$("batch-detail-content");
+    if(!loadedBatchIds.has(batch.batch_id)){content.innerHTML='<div class="batch-detail-notice">正在加载本批次商品明细…</div>';return}
+    if(!items.length){content.innerHTML='<div class="batch-detail-notice">此批次没有商品明细。</div>';return}
+    if(!filteredItems.length){content.innerHTML='<div class="batch-detail-notice">此批次没有符合当前筛选状态的商品。</div>';return}
+    const rows=filteredItems.map(task=>{const sku=task.sku||(task.task_type==="draft_box_publish"?"采集箱自动上架（"+((task.payload||{}).publish_count||"—")+" 条）":task.task_type==="shop_discount_check"?"检查店铺折扣":task.task_type==="erp_loss_order"?"ERP 亏损单处理":task.task_type==="infringement_check"?"侵权商品排查":task.task_type==="shopee_bid_adjustment"?"Shopee 竞价调整":"—");return '<tr><td>'+esc(sku)+'</td><td>'+esc(task.shop_name||"—")+'</td><td><span class="status '+esc(task.status)+'">'+esc(statusNames[task.status]||task.status)+'</span></td><td>'+esc(task.worker_id||"—")+'</td><td>'+esc(formatDate(task.updated_at))+'</td><td><button class="batch-detail-result" type="button" data-result-detail-id="'+esc(task.id)+'" title="查看完整结果说明">'+renderInlineResultCell(task)+'</button></td><td>'+renderRowControlButtons(task)+'</td></tr>'}).join("");
+    content.innerHTML='<div class="batch-detail-table-wrap"><table class="batch-detail-table"><thead><tr><th>SKU / 任务</th><th>目标店铺</th><th>状态</th><th>执行端</th><th>更新时间</th><th>结果说明</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div><p class="batch-detail-footnote">'+(batchStatusFilter?'筛选结果 '+filteredItems.length+' / '+items.length+' 条':'共 '+items.length+' 条')+' 商品任务明细</p>';
+  }
+  async function openBatchDetails(batchId){
+    const batch=batches.find(item=>item.batch_id===batchId);if(!batch)return;
+    const dialog=$("batch-detail-dialog");dialog.dataset.batchId=batchId;batchStatusFilter="";renderBatchDetails(batch);dialog.showModal();
+    if(batch.is_complete&&loadedBatchIds.has(batchId))return;
+    if(!loadedBatchIds.has(batchId))$("batch-detail-content").innerHTML='<div class="batch-detail-notice">正在加载本批次商品明细…</div>';
+    try{
+      await loadBatchTasks(batchId,!batch.is_complete);
+      const current=batches.find(item=>item.batch_id===batchId);if(current&&dialog.open&&dialog.dataset.batchId===batchId)renderBatchDetails(current);
+    }catch(error){if(dialog.open&&dialog.dataset.batchId===batchId)$("batch-detail-content").innerHTML='<div class="batch-detail-notice error">明细加载失败：'+esc(error.message)+'。关闭弹窗后可重新打开重试。</div>'}
+  }
+  function renderTasks(){
+    const daily=recentBatches().sort((left,right)=>String(right.created_at||"").localeCompare(String(left.created_at||""))),counts={queued:0,running:0,succeeded:0,needs_attention:0};daily.forEach(batch=>{for(const key of Object.keys(counts))counts[key]+=Number(batch[key]||0)});
+    $("metric-queued").textContent=counts.queued;$("metric-running").textContent=counts.running;$("metric-succeeded").textContent=counts.succeeded;$("metric-attention").textContent=counts.needs_attention;
+    const cards=daily.map(batch=>{const taskType=batch.task_type==="product_link_assignment"?"分配产品链接到店铺采集箱":batch.task_type==="shopee_bid_adjustment"?"Shopee 竞价调整":batch.task_type==="draft_box_publish"?"采集箱自动上架":batch.task_type==="shop_discount_check"?"检查店铺折扣":batch.task_type==="erp_loss_order"?"ERP 亏损单处理":batch.task_type==="infringement_check"?"侵权商品排查":String(batch.task_type||"未标注任务类型"),total=Number(batch.total||0),paused=Number(batch.paused||0),cancelled=Number(batch.cancelled||0),processed=Math.min(total,Number(batch.succeeded||0)+Number(batch.needs_attention||0)+cancelled),progress=total?Math.min(100,Math.round(processed*100/total)):0,info=batchStateInfo(batch),controls=renderBatchControlButtons(batch,"");return '<div class="batch-summary-card"><button class="batch-summary '+(!batch.is_complete?'batch-summary-live ':'')+'" type="button" data-batch-id="'+esc(batch.batch_id)+'" aria-label="查看批次 '+esc(String(batch.batch_id).slice(0,12))+' 详情"><span class="batch-summary-top"><span class="batch-task-type">'+esc(taskType)+'</span><span class="batch-state '+info.cls+'">'+(!batch.is_complete&&batch.running?'<i></i>':'')+esc(info.label)+'</span></span><span class="batch-summary-title"><strong>批次 '+esc(String(batch.batch_id).slice(0,12))+'</strong><span>'+esc(formatDate(batch.created_at))+' · '+processed+' / '+total+' 项 · '+progress+'%</span></span><span class="batch-progress"><i style="width:'+progress+'%"></i></span><span class="batch-summary-counts"><span>排队 '+Number(batch.queued||0)+'</span>'+(paused?'<span>暂停 '+paused+'</span>':'')+'<span>执行中 '+Number(batch.running||0)+'</span><span>已完成 '+Number(batch.succeeded||0)+'</span><span>需处理 '+Number(batch.needs_attention||0)+'</span>'+(cancelled?'<span>已取消 '+cancelled+'</span>':'')+'</span></button>'+(controls?'<div class="batch-card-controls">'+controls+'</div>':'')+'</div>'}).join("");
+    const now=new Date(), startDay=new Date(now.getFullYear(),now.getMonth(),now.getDate()-(RECENT_RECORD_DAYS-1)), fmtDay=d=>d.toLocaleDateString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit"});
+    $("batch-summaries").innerHTML='<div class="batch-day-heading"><div><h3>近 '+RECENT_RECORD_DAYS+' 天批次</h3><span>'+fmtDay(startDay)+' — '+fmtDay(now)+' · '+daily.length+' 个批次</span></div></div>'+(cards?'<div class="batch-active-list">'+cards+'</div>':'<div class="batch-summary-empty">近 '+RECENT_RECORD_DAYS+' 天还没有任务批次。</div>');
+    const dialog=$("batch-detail-dialog");if(dialog.open&&dialog.dataset.batchId){const active=batches.find(batch=>batch.batch_id===dialog.dataset.batchId);if(active)renderBatchDetails(active)}
+    renderHome();
+  }
+  function formatDate(value){if(!value)return"—";const date=new Date(value);return Number.isNaN(date.getTime())?value:date.toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})}
+  async function refresh(){
+    if(!loggedIn)return;if(refreshInFlight){refreshPending=true;return}
+    refreshInFlight=true;
+    try{
+      const dashboard=await request("/v1/dashboard");shops=dashboard.shops||[];batches=dashboard.batches||[];const recentIds=new Set(recentBatches().map(batch=>batch.batch_id));tasks=tasks.filter(task=>recentIds.has(task.batch_id)||isWithinRecentDays(task.created_at));for(const id of loadedBatchIds)if(!recentIds.has(id))loadedBatchIds.delete(id);for(const id of batchStates.keys())if(!batches.some(batch=>batch.batch_id===id))batchStates.delete(id);realtimeTaskStates.clear();realtimeBatches.clear();
+      const completed=recentBatches().filter(batch=>batch.is_complete&&!loadedBatchIds.has(batch.batch_id)).slice(0,12);
+      const newlyCompleted=completed.filter(batch=>batchesInitialized&&batchStates.get(batch.batch_id)!==true);
+      if(completed.length){
+        const ids=completed.map(batch=>batch.batch_id);
+        const resultData=await request("/v1/batches/results?ids="+encodeURIComponent(ids.join(",")));
+        const taskById=new Map(tasks.map(task=>[task.id,task]));
+        for(const result of resultData.results||[]){loadedBatchIds.add(result.batch_id);for(const task of result.tasks||[])taskById.set(task.id,task)}
+        tasks=[...taskById.values()];
+        if(newlyCompleted.length){const notifications=newlyCompleted.map(batch=>batch.batch_id.slice(0,12));showToast("批次已全部执行完成，已拉取 "+newlyCompleted.reduce((sum,batch)=>sum+Number(batch.total||0),0)+" 条 SKU 结果（"+notifications.join("、")+"）")}
+      }
+      batches.forEach(batch=>batchStates.set(batch.batch_id,Boolean(batch.is_complete)));batchesInitialized=true;renderShops();renderTasks();$("last-sync").textContent="最近同步 "+new Date().toLocaleTimeString("zh-CN");
+    }catch(error){
+      $("last-sync").textContent="同步失败 · 可点击手动刷新";
+      if(error.message.includes("请先登录")){loggedIn=false;closeRealtime();$("token-dialog").showModal()}
+      else showToast("云端同步失败："+error.message);
+    }finally{refreshInFlight=false;if(refreshPending){refreshPending=false;refresh()}}
+  }
+  function closeRealtime(){
+    if(realtimeSource){realtimeSource.close();realtimeSource=null}
+    clearInterval(cloudWsHeartbeat);cloudWsHeartbeat=null;
+    clearTimeout(cloudWsRetry);cloudWsRetry=null;
+    if(cloudWs){try{cloudWs.onclose=null;cloudWs.onerror=null;cloudWs.onmessage=null;cloudWs.close()}catch{}cloudWs=null}
+  }
+  function scheduleRealtimeRender(){
+    if(realtimeRenderTimer)return;
+    realtimeRenderTimer=setTimeout(()=>{
+      realtimeRenderTimer=null;
+      batches.sort((left,right)=>String(right.created_at||"").localeCompare(String(left.created_at||"")));
+      renderTasks();
+      schedulePetBatchSync();
+    },150);
+  }
+  function scheduleRealtimeRefresh(){
+    clearTimeout(realtimeRefreshTimer);
+    realtimeRefreshTimer=setTimeout(()=>{realtimeRefreshTimer=null;refresh()},400);
+  }
+  function onTaskChange(payload){
+    const change=payload.data||payload;
+    const record=change.record||{};
+    const previous=change.old_record||{};
+    if(!record.batch_id||!record.id)return;
+    let batch=batches.find(item=>item.batch_id===record.batch_id);
+    const isInsert=change.type==="INSERT";
+    const alreadyTracked=realtimeTaskStates.has(record.id);
+    if(isInsert&&alreadyTracked)return;
+    if(!batch){
+      if(!isInsert)return;
+      batch={batch_id:record.batch_id,task_type:record.task_type||"",created_at:record.created_at,total:0,queued:0,paused:0,running:0,succeeded:0,needs_attention:0,cancelled:0,is_complete:false};
+      batches.push(batch);
+      realtimeBatches.add(record.batch_id);
+    }
+    const existingIdx=tasks.findIndex(item=>String(item.id)===String(record.id));
+    const existingStatus=existingIdx>=0?tasks[existingIdx].status:null;
+    if(isInsert){
+      realtimeTaskStates.set(record.id,record.status||"queued");
+      if(realtimeBatches.has(record.batch_id)){
+        batch.total++;
+        const status=record.status||"queued";
+        if(Object.prototype.hasOwnProperty.call(batch,status))batch[status]++;
+      }
+    }else{
+      const oldStatus=alreadyTracked?realtimeTaskStates.get(record.id):(existingStatus||previous.status);
+      if(!alreadyTracked&&realtimeBatches.has(record.batch_id)){
+        batch.total++;
+        if(oldStatus&&Object.prototype.hasOwnProperty.call(batch,oldStatus))batch[oldStatus]++;
+      }
+      if(oldStatus&&oldStatus!==record.status){
+        const prevCount=Object.prototype.hasOwnProperty.call(batch,oldStatus)?Number(batch[oldStatus]||0):0;
+        if(prevCount>0){
+          batch[oldStatus]=prevCount-1;
+          if(Object.prototype.hasOwnProperty.call(batch,record.status))batch[record.status]=Number(batch[record.status]||0)+1;
+        }
+        realtimeTaskStates.set(record.id,record.status);
+      }else if(record.status){
+        realtimeTaskStates.set(record.id,record.status);
+      }
+    }
+    if(existingIdx>=0)tasks[existingIdx]={...tasks[existingIdx],...record};
+    else if(loadedBatchIds.has(record.batch_id))tasks.push(record);
+    batch.is_complete=Number(batch.queued||0)+Number(batch.paused||0)+Number(batch.running||0)===0;
+    scheduleRealtimeRender();
+    if(batch.is_complete&&!loadedBatchIds.has(batch.batch_id))scheduleRealtimeRefresh();
+  }
+  async function connectCloudRealtime(){
+    closeRealtime();if(!loggedIn)return;
+    let session;
+    try{session=await cloudEnsureSession()}catch{return}
+    const wsUrl=CLOUD_URL.replace(/^https:/,"wss:")+"/realtime/v1/websocket?apikey="+encodeURIComponent(CLOUD_KEY)+"&vsn=1.0.0";
+    const topic="realtime:public:ops_tasks";
+    let refCounter=1, joinRef="1";
+    const send=(eventName,payload)=>{
+      if(!cloudWs||cloudWs.readyState!==WebSocket.OPEN)return "";
+      const ref=String(refCounter++);
+      cloudWs.send(JSON.stringify({topic:eventName==="heartbeat"?"phoenix":topic,event:eventName,payload,ref,join_ref:eventName==="heartbeat"?null:(joinRef||ref)}));
+      return ref;
+    };
+    const ws=new WebSocket(wsUrl);
+    cloudWs=ws;
+    ws.onopen=()=>{
+      joinRef=send("phx_join",{config:{broadcast:{ack:false,self:false},presence:{enabled:false,key:""},postgres_changes:[{event:"*",schema:"public",table:"ops_tasks"}],private:false},access_token:session.access_token});
+      clearInterval(cloudWsHeartbeat);
+      cloudWsHeartbeat=setInterval(()=>{send("heartbeat",{})},25000);
+    };
+    ws.onmessage=ev=>{
+      try{
+        const msg=JSON.parse(ev.data);
+        if(msg.event==="phx_reply"&&msg.ref===joinRef&&msg.payload&&msg.payload.status==="ok"){
+          cloudWsBackoff=1500;
+          $("last-sync").textContent="云端实时已连接";
+        }else if(msg.event==="postgres_changes"&&msg.payload){
+          const data=msg.payload.data||msg.payload;
+          onTaskChange(data);
+        }
+      }catch{}
+    };
+    const scheduleReconnect=()=>{
+      if(!loggedIn||cloudWs!==ws)return;
+      closeRealtime();
+      $("last-sync").textContent="实时连接断开 · 自动重连中";
+      const delay=cloudWsBackoff;
+      cloudWsBackoff=Math.min(cloudWsBackoff*2,30000);
+      cloudWsRetry=setTimeout(()=>{if(loggedIn)connectCloudRealtime()},delay);
+    };
+    ws.onerror=scheduleReconnect;
+    ws.onclose=scheduleReconnect;
+  }
+  function connectRealtime(){
+    if(IS_CLOUD_MODE){connectCloudRealtime();return}
+    closeRealtime();if(!loggedIn)return;
+    realtimeSource=new EventSource("/v1/events");
+    realtimeSource.addEventListener("ready",()=>{refresh();$("last-sync").textContent="实时通知已连接"});
+    realtimeSource.addEventListener("task_change",event=>{try{onTaskChange(JSON.parse(event.data))}catch(error){showToast("收到无法识别的任务通知，请手动刷新")}});
+    realtimeSource.addEventListener("reconnecting",()=>{$("last-sync").textContent="实时通知暂不可用 · 正在重连"});
+    realtimeSource.onerror=()=>{$("last-sync").textContent="实时通知断开 · 正在自动重连"};
+  }
+  let petSyncTimer=null, petMeta={task_types:[],last_runs:{}};
+  function schedulePetBatchSync(){if(IS_CLOUD_MODE)return;clearTimeout(petSyncTimer);petSyncTimer=setTimeout(()=>{request("/v1/pet/event",{method:"POST",body:JSON.stringify({type:"sync_batches",batches})}).catch(()=>{})},350)}
+  function renderPetRuleTimes(card,count,existingTimes){
+    const defaults=["10:00","15:00","19:00","21:00"], wrap=card.querySelector(".pet-times-wrap");
+    if(!wrap)return;
+    const vals=Array.from({length:count},(_,idx)=>existingTimes[idx]||defaults[idx]||"10:00");
+    wrap.innerHTML=vals.map((val,idx)=>'<input type="time" data-pet-time="'+idx+'" value="'+esc(val)+'" required>').join("");
+  }
+  function renderPetRules(settings,lastRuns,taskTypes){
+    const list=$("pet-rules-list"); if(!list)return;
+    const types=taskTypes&&taskTypes.length?taskTypes:Object.entries(taskTypeNames).map(([id,label])=>({id,label}));
+    list.innerHTML=types.map(item=>{
+      const rule=(settings.rules&&settings.rules[item.id])||{enabled:false,mode:"daily",times:["10:00"],interval_days:1};
+      const times=Array.isArray(rule.times)&&rule.times.length?rule.times:["10:00"];
+      const lastLabel=lastRuns&&lastRuns[item.id]?"上次执行："+formatDate(lastRuns[item.id]):"尚无执行记录";
+      const isDaily=rule.mode!=="interval_days";
+      const dailyCount=Math.max(1,Math.min(3,times.length));
+      return '<div class="pet-rule-card'+(rule.enabled?'':' is-disabled')+'" data-pet-task="'+esc(item.id)+'"><div class="pet-rule-head"><label class="pet-rule-title"><input type="checkbox" data-pet-enabled'+(rule.enabled?' checked':'')+'><span>'+esc(item.label)+'</span></label><span class="pet-rule-last">'+esc(lastLabel)+'</span></div><div class="pet-rule-body"><select data-pet-mode aria-label="提醒方式"><option value="daily"'+(isDaily?' selected':'')+'>每天定时提醒</option><option value="interval_days"'+(!isDaily?' selected':'')+'>每隔几天提醒</option></select><div class="pet-daily-box" '+(isDaily?'':'hidden')+'><select data-pet-daily-count aria-label="每天次数"><option value="1"'+(dailyCount===1?' selected':'')+'>每天 1 次</option><option value="2"'+(dailyCount===2?' selected':'')+'>每天 2 次</option><option value="3"'+(dailyCount===3?' selected':'')+'>每天 3 次</option></select><span class="pet-times-wrap"></span></div><div class="pet-interval-box" '+(isDaily?'hidden':'')+'><span class="pet-inline-text">每</span><input type="number" data-pet-days min="1" max="30" step="1" value="'+esc(rule.interval_days||3)+'"><span class="pet-inline-text">天未执行，在</span><input type="time" data-pet-interval-time value="'+esc(times[0]||"10:00")+'"><span class="pet-inline-text">提醒</span></div></div></div>';
+    }).join("");
+    list.querySelectorAll(".pet-rule-card").forEach(card=>{
+      const id=card.dataset.petTask, rule=(settings.rules&&settings.rules[id])||{times:["10:00"]};
+      const times=Array.isArray(rule.times)&&rule.times.length?rule.times:["10:00"];
+      renderPetRuleTimes(card,Math.max(1,Math.min(3,times.length)),times);
+      const toggleCardDisabled=()=>card.classList.toggle("is-disabled",!card.querySelector("[data-pet-enabled]").checked);
+      card.querySelector("[data-pet-enabled]").addEventListener("change",toggleCardDisabled);
+      card.querySelector("[data-pet-mode]").addEventListener("change",event=>{
+        const daily=event.target.value==="daily";
+        card.querySelector(".pet-daily-box").hidden=!daily;
+        card.querySelector(".pet-interval-box").hidden=daily;
+      });
+      card.querySelector("[data-pet-daily-count]").addEventListener("change",event=>{
+        const cur=Array.from(card.querySelectorAll("[data-pet-time]"),inp=>inp.value).filter(Boolean);
+        renderPetRuleTimes(card,Number(event.target.value)||1,cur);
+      });
+    });
+  }
+  async function openPetSettings(){
+    try{
+      const data=await request("/v1/pet/settings");
+      petMeta=data;
+      const settings=data.settings||{};
+      $("pet-enabled").checked=settings.enabled!==false;
+      if($("pet-auto-hide"))$("pet-auto-hide").checked=settings.auto_hide!==false;
+      $("pet-sound").checked=settings.sound_enabled!==false;
+      renderPetRules(settings,data.last_runs||{},data.task_types||[]);
+      $("pet-dialog").showModal();
+    }catch(error){showToast("读取萌宠设置失败："+error.message)}
+  }
+  function collectPetSettings(){
+    const rules={};
+    document.querySelectorAll("#pet-rules-list .pet-rule-card").forEach(card=>{
+      const id=card.dataset.petTask, mode=card.querySelector("[data-pet-mode]").value;
+      const times=mode==="daily"
+        ? Array.from(card.querySelectorAll("[data-pet-time]"),inp=>inp.value).filter(Boolean)
+        : [card.querySelector("[data-pet-interval-time]").value||"10:00"];
+      rules[id]={
+        enabled:card.querySelector("[data-pet-enabled]").checked,
+        mode,
+        times:times.length?times:["10:00"],
+        interval_days:Math.max(1,Math.min(30,Number(card.querySelector("[data-pet-days]").value)||1)),
+      };
+    });
+    return {enabled:$("pet-enabled").checked,auto_hide:$("pet-auto-hide")?$("pet-auto-hide").checked:true,sound_enabled:$("pet-sound").checked,rules};
+  }
+  $("pet-open")?.addEventListener("click",openPetSettings);
+  $("pet-close")?.addEventListener("click",()=>$("pet-dialog").close());
+  $("pet-cancel")?.addEventListener("click",()=>$("pet-dialog").close());
+  $("pet-test")?.addEventListener("click",async()=>{try{await request("/v1/pet/event",{method:"POST",body:JSON.stringify({type:"test_remind"})});showToast("小橘猫已跑出来弹出暖橙色定时提醒 🐱")}catch(error){showToast("测试失败："+error.message)}});
+  $("pet-test-complete")?.addEventListener("click",async()=>{try{await request("/v1/pet/event",{method:"POST",body:JSON.stringify({type:"test_complete"})});showToast("小橘猫已跑出来弹出薄荷绿完成通知 🐱")}catch(error){showToast("测试失败："+error.message)}});
+  $("pet-form")?.addEventListener("submit",async event=>{event.preventDefault();const button=$("pet-save");button.disabled=true;try{await request("/v1/pet/settings",{method:"POST",body:JSON.stringify(collectPetSettings())});$("pet-dialog").close();showToast("小橘猫提醒设置已保存 🐱")}catch(error){showToast("保存失败："+error.message)}finally{button.disabled=false}});
+  window.__opsPetNavigate=function(action){
+    if(!action||typeof action!=="object")return;
+    if(action.view==="pet_settings"){openPetSettings();return}
+    if(action.view==="create"){
+      document.querySelector('.workbench-nav [data-view-link="create"]')?.click();
+      if(action.taskType){document.querySelector('[data-task-plan="'+action.taskType+'"]')?.click()}
+      return;
+    }
+    if(action.view==="history"){
+      document.querySelector('.workbench-nav [data-view-link="history"]')?.click();
+      if(action.batchId){setTimeout(()=>openBatchDetails(action.batchId),120)}
+    }
+  };
+  async function loadStartupStatus(){const button=$("startup-toggle");if(!button)return;try{const data=await request("/v1/app/startup");if(!data.supported){button.hidden=true;return}const enabled=Boolean(data.enabled);button.hidden=false;button.setAttribute("aria-pressed",String(enabled));button.textContent=enabled?"开机自启：已开启":"开机自启：未开启"}catch{}}
+  $("startup-toggle")?.addEventListener("click",async()=>{const button=$("startup-toggle");if(!button)return;const next=button.getAttribute("aria-pressed")!=="true";button.disabled=true;try{const data=await request("/v1/app/startup",{method:"POST",body:JSON.stringify({enabled:next})});const enabled=Boolean(data.enabled);button.setAttribute("aria-pressed",String(enabled));button.textContent=enabled?"开机自启：已开启":"开机自启：未开启";showToast(enabled?"已开启运营面板开机自动启动":"已关闭运营面板开机自动启动")}catch(error){showToast("设置开机自启失败："+error.message)}finally{button.disabled=false}});
+  window.addEventListener("focus",()=>{if(!IS_CLOUD_MODE)loadStartupStatus();else if(loggedIn)refresh()});
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden){if(!IS_CLOUD_MODE)loadStartupStatus();else if(loggedIn){refresh();if(!cloudWs||cloudWs.readyState!==WebSocket.OPEN)connectCloudRealtime()}}});
+  async function checkLogin(){try{const data=await request("/v1/auth/status");loggedIn=data.authenticated;$("token-open").textContent=loggedIn?data.email+"　·　账号设置":"登录运营账号";$("logout-button").hidden=!loggedIn;$("remember-login").checked=Boolean(data.remembered);if(loggedIn){$("last-sync").textContent="已登录 · 正在连接实时通知";await refresh();connectRealtime()}else{$("token-dialog").showModal()}}catch(error){loggedIn=false;$("token-dialog").showModal()}}
+  $("token-open").addEventListener("click",()=>{$("logout-button").hidden=!loggedIn;$("token-dialog").showModal()});
+  $("login-close").addEventListener("click",()=>$("token-dialog").close());
+  $("logout-button").addEventListener("click",async()=>{try{await request("/v1/auth/logout",{method:"POST",body:"{}"});loggedIn=false;closeRealtime();$("remember-login").checked=true;$("token-dialog").close();$("token-open").textContent="登录运营账号";$("last-sync").textContent="已退出登录"}catch(error){showToast("退出登录失败："+error.message)}});
+  $("token-form").addEventListener("submit",async event=>{event.preventDefault();const button=$("token-save"),feedback=$("login-feedback");button.disabled=true;button.textContent="正在登录…";feedback.className="login-feedback";feedback.textContent="正在连接 Supabase，请稍候…";try{const data=await request("/v1/auth/login",{method:"POST",body:JSON.stringify({email:$("admin-email").value.trim(),password:$("admin-password").value,remember:$("remember-login").checked})});loggedIn=true;$("admin-password").value="";$("token-dialog").close();$("token-open").textContent=data.email+"　·　账号设置";await refresh();connectRealtime();showToast("运营账号登录成功")}catch(error){feedback.classList.add("error");feedback.textContent=error.message||"登录失败，请检查账号、密码和网络连接"}finally{button.disabled=false;button.textContent="登录"}});
+  function updateTaskMode(){
+    const taskType=$("task-type").value,bidding=taskType==="shopee_bid_adjustment",draftPublish=taskType==="draft_box_publish",discountCheck=taskType==="shop_discount_check",erpLoss=taskType==="erp_loss_order",infringeCheck=taskType==="infringement_check",selected=taskType==="product_link_assignment"||bidding||draftPublish||discountCheck||erpLoss||infringeCheck;
+    $("task-title").textContent=bidding?"Shopee 竞价调整":draftPublish?"采集箱自动上架":discountCheck?"检查店铺折扣":erpLoss?"ERP 亏损单处理":infringeCheck?"侵权商品排查":selected?"分配产品链接":"选择运营计划";
+    $("plan-hint").hidden=selected;
+    $("link-fields").hidden=!selected||bidding||draftPublish||discountCheck||erpLoss||infringeCheck;
+    $("bid-fields").hidden=!bidding;
+    $("draft-publish-fields").hidden=!draftPublish;
+    $("discount-check-fields").hidden=!discountCheck;
+    $("erp-loss-fields").hidden=!erpLoss;
+    $("infringement-check-fields").hidden=!infringeCheck;
+    $("shop-heading").hidden=!selected;
+    document.querySelector(".shop-hint").hidden=!selected;
+    $("shop-list").hidden=!selected;
+    $("submit-batch").closest(".submit-row").hidden=!selected;
+    $("form-result").hidden=true;
+    $("sku-input").required=selected&&!bidding&&!draftPublish&&!discountCheck&&!erpLoss&&!infringeCheck;
+    $("form-hint").textContent=!selected?"请先选择上方运营计划。":bidding?"按店铺站点进入对应 Shopee 卖家中心；未配置战斧店铺名的店铺不可选。":draftPublish?"每个选中店铺将按设定条数从采集箱逐条上架；未配置 SKU 前缀的店铺不可选。":discountCheck?"选择目标店铺即可提交；自动修复自动延续、给未打折商品建活动并补足至少 3 条有效折扣活动。":erpLoss?"选择已配置 ERP 店铺名的目标店铺即可提交；确认全部亏本单并汇总当日累计 ≥ 5 单亏损的 Item ID 与状态。":infringeCheck?"选择已配置战斧店铺名的目标店铺即可提交；自动下载在线商品报表并比对共享侵权产品表。":"每个合格 SKU 将分配到所有选中的店铺。";
+    const note=document.querySelector("#bid-fields .bid-note");
+    if(note)note.textContent="支持菲律宾、马来西亚、印度尼西亚、泰国、越南；竞价页面按实际显示语言识别控件。新竞价先处理，再按获胜状态和 Best 利润率检查退出条件。";
+    const hint=document.querySelector(".shop-hint");
+    if(hint)hint.textContent=draftPublish?"按店小秘店铺名筛选采集箱；自动上架需先在“店铺配置”填写对应 SKU 前缀。":discountCheck?"按店小秘店铺名筛选折扣活动；站点为越南时默认设置 34% OFF，其余站点默认 53% OFF。":erpLoss?"按「ERP 店铺名」在弗睿 ERP 筛选待检查订单；未配置 ERP 店铺名的店铺不可选。":infringeCheck?"按「战斧店铺名」与站点打开对应 Shopee 卖家中心下载商品报表；未配置战斧店铺名的店铺不可选。":"店铺名称填写店小秘名称；竞价任务还需配置对应战斧店铺名及站点。商品链接认领/分配不区分站点。";
+    renderShops();
+  }
+  async function submitBidTask(){const button=$("submit-batch"),result=$("form-result"),shop_ids=Array.from(document.querySelectorAll('input[name="shop"]:checked')).map(node=>node.value),minimum=Number($("bid-min-margin").value),exit=Number($("bid-exit-margin").value);result.hidden=true;if(!shop_ids.length)return showToast("至少选择一个已配置战斧店铺的店铺");if(!Number.isFinite(minimum)||minimum<0||minimum>=100)return showToast("参与竞价最低利润率必须在 0 到 100 之间（不含 100）");if(!Number.isFinite(exit)||exit<0||exit>100)return showToast("退出利润率必须在 0 到 100 之间");button.disabled=true;button.textContent="正在创建竞价任务…";try{const data=await request("/v1/bids/batches",{method:"POST",body:JSON.stringify({shop_ids,minimum_bid_margin_percent:minimum,exit_below_margin_percent:exit,require_sales:$("bid-require-sales").checked})});result.classList.remove("error");result.innerHTML='已提交 Shopee 竞价调整任务：<strong>'+data.tasks.length+'</strong> 个店铺；批次号 <code>'+esc(String(data.batch_id).slice(0,12))+'</code>。';result.hidden=false;await refresh();$("tasks").scrollIntoView({behavior:"smooth",block:"start"})}catch(error){result.classList.add("error");result.textContent="竞价任务提交失败："+error.message;result.hidden=false}finally{button.disabled=false;button.textContent="提交执行任务　→"}}
+  async function submitDraftPublishTask(){const button=$("submit-batch"),result=$("form-result"),shop_ids=Array.from(document.querySelectorAll('input[name="shop"]:checked')).map(node=>node.value),publish_count=Number($("draft-publish-count").value),profit_margin_percent=Number($("draft-profit-margin").value);result.hidden=true;if(!shop_ids.length)return showToast("至少选择一个已配置 SKU 前缀的店铺");if(!Number.isInteger(publish_count)||publish_count<1||publish_count>100)return showToast("每店上架条数必须是 1 到 100 之间的整数");if(!Number.isFinite(profit_margin_percent)||profit_margin_percent<0||profit_margin_percent>95)return showToast("目标利润率必须在 0 到 95 之间");button.disabled=true;button.textContent="正在创建上架任务…";try{const data=await request("/v1/draft-publish/batches",{method:"POST",body:JSON.stringify({shop_ids,publish_count,profit_margin_percent})});result.classList.remove("error");result.innerHTML='已提交采集箱自动上架任务：<strong>'+data.tasks.length+'</strong> 个店铺（每店 '+publish_count+' 条，利润率 '+profit_margin_percent+'%）；批次号 <code>'+esc(String(data.batch_id).slice(0,12))+'</code>。';result.hidden=false;await refresh();$("tasks").scrollIntoView({behavior:"smooth",block:"start"})}catch(error){result.classList.add("error");result.textContent="采集箱上架任务提交失败："+error.message;result.hidden=false}finally{button.disabled=false;button.textContent="提交执行任务　→"}}
+  async function submitDiscountCheckTask(){const button=$("submit-batch"),result=$("form-result"),shop_ids=Array.from(document.querySelectorAll('input[name="shop"]:checked')).map(node=>node.value);result.hidden=true;if(!shop_ids.length)return showToast("至少选择一个目标店铺");button.disabled=true;button.textContent="正在创建折扣检查任务…";try{const data=await request("/v1/discount-check/batches",{method:"POST",body:JSON.stringify({shop_ids})});result.classList.remove("error");result.innerHTML='已提交检查店铺折扣任务：<strong>'+data.tasks.length+'</strong> 个店铺；批次号 <code>'+esc(String(data.batch_id).slice(0,12))+'</code>。';result.hidden=false;await refresh();$("tasks").scrollIntoView({behavior:"smooth",block:"start"})}catch(error){result.classList.add("error");result.textContent="折扣检查任务提交失败："+error.message;result.hidden=false}finally{button.disabled=false;button.textContent="提交执行任务　→"}}
+  async function submitErpLossTask(){const button=$("submit-batch"),result=$("form-result"),shop_ids=Array.from(document.querySelectorAll('input[name="shop"]:checked')).map(node=>node.value);result.hidden=true;if(!shop_ids.length)return showToast("至少选择一个已配置 ERP 店铺名的店铺");button.disabled=true;button.textContent="正在创建 ERP 亏损单任务…";try{const data=await request("/v1/erp-loss/batches",{method:"POST",body:JSON.stringify({shop_ids})});result.classList.remove("error");result.innerHTML='已提交 ERP 亏损单处理任务：<strong>'+data.tasks.length+'</strong> 个店铺；批次号 <code>'+esc(String(data.batch_id).slice(0,12))+'</code>。';result.hidden=false;await refresh();$("tasks").scrollIntoView({behavior:"smooth",block:"start"})}catch(error){result.classList.add("error");result.textContent="ERP 亏损单任务提交失败："+error.message;result.hidden=false}finally{button.disabled=false;button.textContent="提交执行任务　→"}}
+  async function submitInfringementCheckTask(){const button=$("submit-batch"),result=$("form-result"),shop_ids=Array.from(document.querySelectorAll('input[name="shop"]:checked')).map(node=>node.value);result.hidden=true;if(!shop_ids.length)return showToast("至少选择一个已配置战斧店铺名的店铺");button.disabled=true;button.textContent="正在创建侵权排查任务…";try{const data=await request("/v1/infringement-check/batches",{method:"POST",body:JSON.stringify({shop_ids})});result.classList.remove("error");result.innerHTML='已提交侵权商品排查任务：<strong>'+data.tasks.length+'</strong> 个店铺；批次号 <code>'+esc(String(data.batch_id).slice(0,12))+'</code>。';result.hidden=false;await refresh();$("tasks").scrollIntoView({behavior:"smooth",block:"start"})}catch(error){result.classList.add("error");result.textContent="侵权排查任务提交失败："+error.message;result.hidden=false}finally{button.disabled=false;button.textContent="提交执行任务　→"}}
+  $("task-type").addEventListener("change",updateTaskMode);document.querySelectorAll("[data-task-plan]").forEach(button=>button.addEventListener("click",()=>{$("task-type").value=button.dataset.taskPlan;document.querySelectorAll("[data-task-plan]").forEach(item=>{const active=item===button;item.classList.toggle("active",active);item.setAttribute("aria-pressed",String(active))});updateTaskMode()}));$("shop-select-all")?.addEventListener("click",()=>{const enabled=Array.from(document.querySelectorAll('#shop-list input[name="shop"]:not(:disabled)'));if(!enabled.length)return;const shouldSelectAll=!enabled.every(input=>input.checked);enabled.forEach(input=>{input.checked=shouldSelectAll});updateShopSelectAllState()});$("shop-list").addEventListener("change",event=>{if(event.target.matches('input[name="shop"]'))updateShopSelectAllState()});updateTaskMode();
+  $("shop-manage").addEventListener("click",()=>openShopEditor(null));$("shop-cancel").addEventListener("click",closeShopEditor);$("delete-shop-close").addEventListener("click",()=>$("delete-shop-dialog").close());$("delete-shop-cancel").addEventListener("click",()=>$("delete-shop-dialog").close());$("delete-shop-dialog").addEventListener("close",()=>{deletingShop=null;deleteInFlight=false;deleteShopDialog.dataset.shopId=""});const deleteShopDialog=$("delete-shop-dialog");deleteShopDialog.addEventListener("click",async event=>{if(!event.target.closest("#delete-shop-confirm"))return;const shop=deletingShop||shops.find(item=>String(item.id)===deleteShopDialog.dataset.shopId);const button=$("delete-shop-confirm"),errorNode=$("delete-shop-error");if(!shop){errorNode.textContent="店铺信息已失效，请关闭后重新操作。";return}if(deleteInFlight)return;deletingShop=shop;deleteInFlight=true;button.disabled=true;button.textContent="正在删除…";errorNode.textContent="正在提交删除请求…";try{await request("/v1/shops/"+encodeURIComponent(shop.id),{method:"DELETE"});deleteShopDialog.close();await refresh();showToast("店铺及其历史任务已删除")}catch(error){if(deleteShopDialog.open){errorNode.textContent=error.message;button.disabled=false;button.textContent="删除店铺";deleteInFlight=false}else showToast(error.message)}});$("shop-config-list").addEventListener("click",async event=>{const edit=event.target.closest("[data-edit-shop]"),remove=event.target.closest("[data-delete-shop]");if(edit){const shop=shops.find(item=>String(item.id)===edit.dataset.editShop);if(shop)openShopEditor(shop);return}if(remove){const shop=shops.find(item=>String(item.id)===remove.dataset.deleteShop);if(shop)openShopDeleteDialog(shop)}});$("shop-save").addEventListener("click",async()=>{const name=$("shop-name").value.trim(),zhanfu_name=$("shop-zhanfu-name").value.trim(),sku_prefix=$("shop-sku-prefix").value.trim(),isEditing=Boolean(editingShopId);if(!name)return showToast("请填写店小秘店铺名称");const path=isEditing?"/v1/shops/"+encodeURIComponent(editingShopId):"/v1/shops";try{await request(path,{method:"POST",body:JSON.stringify({name,zhanfu_name,site:$("shop-site").value,erp_name:$("shop-erp-name").value.trim(),sku_prefix})});closeShopEditor();await refresh();showToast(isEditing?"店铺配置已更新":"店铺映射已保存")}catch(error){showToast(error.message)}});
+  document.querySelectorAll("[data-view-link]").forEach(link=>link.addEventListener("click",()=>{const view=link.dataset.viewLink;document.body.dataset.view=view;$("shop-config").hidden=view!=="shops";document.querySelectorAll("[data-view-link]").forEach(item=>item.classList.toggle("active",item.dataset.viewLink===view));const title=document.querySelector(".topbar h1");if(title)title.textContent=view==="shops"?"管理运营店铺配置":view==="history"?"任务执行记录":"把重复操作，交给执行端";if(view==="shops")renderShopConfig()}));  $("batch-form").addEventListener("submit",async event=>{
+    event.preventDefault();
+    if(!$("task-type").value)return showToast("请先选择运营计划");if($("task-type").value==="shopee_bid_adjustment"){await submitBidTask();return}if($("task-type").value==="draft_box_publish"){await submitDraftPublishTask();return}if($("task-type").value==="shop_discount_check"){await submitDiscountCheckTask();return}if($("task-type").value==="erp_loss_order"){await submitErpLossTask();return}if($("task-type").value==="infringement_check"){await submitInfringementCheckTask();return}
+    const button=$("submit-batch"),result=$("form-result"),rawSkus=$("sku-input").value.split(/[\s,，;；]+/).map(value=>value.trim()).filter(Boolean),shop_ids=Array.from(document.querySelectorAll('input[name="shop"]:checked')).map(node=>node.value);
+    const skus=Array.from(new Set(rawSkus.map(value=>value.toUpperCase()))),eligible=skus.filter(sku=>sku.endsWith("1")||sku.endsWith("00")),ignored=skus.length-eligible.length,duplicates=rawSkus.length-skus.length,chunkSize=500;
+    result.hidden=true;
+    if(!skus.length)return showToast("请填写 SKU");
+    if(!eligible.length)return showToast("没有以 1 或 00 结尾的 SKU");
+    if(!shop_ids.length)return showToast("至少选择一个目标店铺");
+    const chunks=[];for(let index=0;index<eligible.length;index+=chunkSize)chunks.push(eligible.slice(index,index+chunkSize));
+    button.disabled=true;button.textContent=chunks.length>1?`正在提交第 1/${chunks.length} 批…`:"正在提交…";
+    const created=[];
+    try{
+      for(let index=0;index<chunks.length;index++){
+        button.textContent=chunks.length>1?`正在提交第 ${index+1}/${chunks.length} 批…`:"正在提交…";
+        const data=await request("/v1/batches",{method:"POST",body:JSON.stringify({skus:chunks[index],shop_ids})});
+        created.push(data);
+      }
+      const totalTasks=created.reduce((sum,batch)=>sum+batch.tasks.length,0);
+      const batchLabels=created.map(batch=>'<code>'+esc(batch.batch_id.slice(0,12))+'</code>').join("、");
+      result.classList.remove("error");
+      result.innerHTML='已提交 <strong>'+totalTasks+'</strong> 个 SKU × 店铺任务；共 '+created.length+' 个批次；筛除 '+ignored+' 个不以 1/00 结尾的 SKU，去重 '+duplicates+' 项。批次号：'+batchLabels;
+      result.hidden=false;$("sku-input").value="";await refresh();$("tasks").scrollIntoView({behavior:"smooth",block:"start"});
+    }catch(error){
+      result.classList.add("error");
+      const completed=created.length,labels=created.map(batch=>batch.batch_id.slice(0,12)).join("、"),totalTasks=created.reduce((sum,batch)=>sum+batch.tasks.length,0);
+      result.textContent=completed===chunks.length?`已成功提交全部 ${completed} 批（${totalTasks} 个 SKU × 店铺任务），但刷新状态失败：${error.message}`:completed?`提交中断：已成功提交 ${completed}/${chunks.length} 批（${totalTasks} 个 SKU × 店铺任务，批次 ${labels}）；其余未提交。请不要重复提交整份清单，以免重复创建任务。原因：${error.message}`:`提交失败，云端批次状态可能尚未同步；请先查看批次列表，避免重复提交。原因：${error.message}`;
+      result.hidden=false;
+      if(completed)refresh().catch(()=>{});
+    }finally{button.disabled=false;button.textContent="提交执行任务　→"}
+  });
+  document.addEventListener("click",async event=>{
+    const batchCtrl=event.target.closest("button[data-batch-action]");
+    if(batchCtrl){
+      event.stopPropagation();
+      const action=batchCtrl.dataset.batchAction, bid=batchCtrl.dataset.targetBatchId, hasRunning=batchCtrl.dataset.hasRunning==="1";
+      const runNow=async()=>{batchCtrl.disabled=true;try{await executeControlAction("batch",bid,action)}catch(error){showToast("操作失败："+error.message)}finally{batchCtrl.disabled=false}};
+      if(action==="cancel"){
+        openConfirmActionDialog("确认取消整批任务",hasRunning?"该批次包含正在执行中的任务，取消后会立即强停执行端当前操作，并取消剩余排队/暂停任务。确定继续吗？":"确定取消该批次中所有未完成的任务吗？取消后无法恢复。","确定取消批次",runNow);
+      }else{await runNow()}
+      return;
+    }
+    const taskCtrl=event.target.closest("button[data-task-action]");
+    if(taskCtrl){
+      event.stopPropagation();
+      const action=taskCtrl.dataset.taskAction, tid=taskCtrl.dataset.targetTaskId, isRunning=taskCtrl.dataset.isRunning==="1";
+      const runNow=async()=>{taskCtrl.disabled=true;try{await executeControlAction("task",tid,action)}catch(error){showToast("操作失败："+error.message)}finally{taskCtrl.disabled=false}};
+      if(action==="cancel"){
+        openConfirmActionDialog(isRunning?"确认立即强停并取消":"确认取消单条任务",isRunning?"该任务正在执行中，点击确定后会立即强停当前 Ego / 战斧操作并标为「已取消」。确定取消吗？":"确定取消这条未执行的任务吗？取消后无法恢复。",isRunning?"立即强停并取消":"确定取消",runNow);
+      }else{await runNow()}
+      return;
+    }
+    const resultButton=event.target.closest("button[data-result-detail-id]");if(resultButton){event.stopPropagation();openResultDetails(resultButton.dataset.resultDetailId);return}
+    const button=event.target.closest("button[data-batch-id]");if(button)openBatchDetails(button.dataset.batchId);
+  });
+  $("confirm-action-close")?.addEventListener("click",()=>{pendingConfirmAction=null;$("confirm-action-dialog").close()});
+  $("confirm-action-cancel")?.addEventListener("click",()=>{pendingConfirmAction=null;$("confirm-action-dialog").close()});
+  $("confirm-action-dialog")?.addEventListener("click",event=>{if(event.target===$("confirm-action-dialog")){pendingConfirmAction=null;$("confirm-action-dialog").close()}});
+  $("confirm-action-ok")?.addEventListener("click",async()=>{const fn=pendingConfirmAction;pendingConfirmAction=null;$("confirm-action-dialog").close();if(fn)await fn()});
+  $("batch-detail-stats").addEventListener("click",event=>{const button=event.target.closest("button[data-batch-filter]");if(!button)return;const dialog=$("batch-detail-dialog"),batch=batches.find(item=>item.batch_id===dialog.dataset.batchId);if(!dialog.open||!batch)return;const nextFilter=button.dataset.batchFilter;batchStatusFilter=nextFilter==="all"||batchStatusFilter===nextFilter?"":nextFilter;renderBatchDetails(batch)});
+  $("batch-detail-close").addEventListener("click",()=>$("batch-detail-dialog").close());$("batch-detail-dialog").addEventListener("click",event=>{if(event.target===$("batch-detail-dialog"))$("batch-detail-dialog").close()});$("refresh-now").addEventListener("click",refresh);setupWorkbench();renderHome();loadStartupStatus();checkLogin();
+  $("result-detail-close").addEventListener("click",()=> $("result-detail-dialog").close());
+  $("result-detail-done").addEventListener("click",()=> $("result-detail-dialog").close());
+  $("result-detail-dialog").addEventListener("click",async event=>{
+    if(event.target===$("result-detail-dialog")){$("result-detail-dialog").close();return}
+    const copyBtn=event.target.closest("[data-copy-text]");
+    if(copyBtn){
+      const text=copyBtn.dataset.copyText||"";
+      try{await navigator.clipboard.writeText(text);showToast(text.includes("\n")?"已复制全部 "+text.split("\n").length+" 条编号":"已复制："+text)}
+      catch{showToast("复制失败，请手动复制")}
+    }
+  });
+  $("result-detail-copy").addEventListener("click",async()=>{try{await navigator.clipboard.writeText($("result-detail-dialog").dataset.message||"");showToast("结果说明已复制")}catch{showToast("复制失败，请手动选择详情文本")}});
+})();
+
+
+
