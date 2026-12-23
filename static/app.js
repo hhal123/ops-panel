@@ -1,6 +1,6 @@
 (function(){
   const $=id=>document.getElementById(id), statusNames={queued:"排队中",paused:"已暂停",running:"执行中",succeeded:"已完成",needs_attention:"需运营处理",cancelled:"已取消"};
-  let loggedIn=false, shops=[], tasks=[], batches=[], toastTimer, refreshInFlight=false, refreshPending=false, realtimeSource=null, batchesInitialized=false, editingShopId=null, batchStatusFilter="", pendingConfirmAction=null, realtimeRenderTimer=null, realtimeRefreshTimer=null; const realtimeTaskStates=new Map(), realtimeBatches=new Set(), loadedBatchIds=new Set(), batchStates=new Map(); 
+  let loggedIn=false, shops=[], tasks=[], batches=[], toastTimer, refreshInFlight=false, refreshPending=false, realtimeSource=null, batchesInitialized=false, editingShopId=null, batchStatusFilter="", historyDayFilter="all", pendingConfirmAction=null, realtimeRenderTimer=null, realtimeRefreshTimer=null; const realtimeTaskStates=new Map(), realtimeBatches=new Set(), loadedBatchIds=new Set(), batchStates=new Map(); 
   const esc=value=>String(value??"").replace(/[&<>"']/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[char]));
   const shopeeSites=["菲律宾","马来西亚","印度尼西亚","泰国","越南"];
   const siteSelect=$("shop-site");shopeeSites.forEach(site=>{if(!Array.from(siteSelect.options).some(option=>option.value===site)){siteSelect.add(new Option(site,site))}});
@@ -137,7 +137,7 @@
   async function request(path,options={}){if(IS_CLOUD_MODE)return cloudRequest(path,options);const headers={...(options.headers||{})};if(options.body)headers["Content-Type"]="application/json";const response=await fetch(path,{...options,headers,cache:"no-store"});const data=await response.json().catch(()=>({error:"服务响应格式异常"}));if(!response.ok)throw new Error(data.error||"请求失败（HTTP "+response.status+"）");return data}
   function showToast(message){const node=$("toast");node.textContent=message;node.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>node.classList.remove("show"),3500)}
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261223-cloud-web";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261223-day-time";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -354,11 +354,86 @@
     }
     return {html:parts.join(""),structured:parsed.structured};
   }
+  function formatClock(value,withSec=false){
+    if(!value)return "—";
+    const d=new Date(value);
+    if(Number.isNaN(d.getTime()))return String(value);
+    const pad=n=>String(n).padStart(2,"0");
+    return withSec?pad(d.getHours())+":"+pad(d.getMinutes())+":"+pad(d.getSeconds()):pad(d.getHours())+":"+pad(d.getMinutes());
+  }
+  function formatDurationMs(ms){
+    if(!Number.isFinite(ms)||ms<0)return "";
+    const sec=Math.round(ms/1000);
+    if(sec<60)return sec+" 秒";
+    const min=Math.floor(sec/60), remSec=sec%60;
+    if(min<60)return remSec?min+" 分 "+remSec+" 秒":min+" 分钟";
+    const hr=Math.floor(min/60), remMin=min%60;
+    return remMin?hr+" 小时 "+remMin+" 分":hr+" 小时";
+  }
+  function getTaskTiming(task){
+    const start=task&&task.started_at?new Date(task.started_at):null;
+    const end=task&&(task.finished_at||(task.status!=="queued"&&task.status!=="running"&&task.status!=="paused"?task.updated_at:null))?new Date(task.finished_at||task.updated_at):null;
+    const validStart=start&&!Number.isNaN(start.getTime())?start:null;
+    const validEnd=end&&!Number.isNaN(end.getTime())?end:null;
+    if(validStart&&validEnd){
+      return {startText:formatClock(validStart,true),endText:formatClock(validEnd,true),duration:formatDurationMs(validEnd.getTime()-validStart.getTime()),running:false};
+    }
+    if(validStart&&task&&task.status==="running"){
+      return {startText:formatClock(validStart,true),endText:"",duration:formatDurationMs(Date.now()-validStart.getTime()),running:true};
+    }
+    return {startText:validStart?formatClock(validStart,true):"",endText:"",duration:"",running:false};
+  }
+  function getBatchTiming(batch){
+    const items=tasks.filter(item=>item.batch_id===batch.batch_id);
+    let minStart=batch.started_at?new Date(batch.started_at).getTime():Infinity;
+    let maxEnd=batch.finished_at?new Date(batch.finished_at).getTime():0;
+    let hasRunning=Number(batch.running||0)>0;
+    for(const t of items){
+      if(t.started_at){const s=new Date(t.started_at).getTime();if(Number.isFinite(s)&&s<minStart)minStart=s}
+      const fin=t.finished_at||(t.status!=="queued"&&t.status!=="running"&&t.status!=="paused"?t.updated_at:null);
+      if(fin){const e=new Date(fin).getTime();if(Number.isFinite(e)&&e>maxEnd)maxEnd=e}
+      if(t.status==="running")hasRunning=true;
+    }
+    const created=batch.created_at?new Date(batch.created_at).getTime():NaN;
+    if(Number.isFinite(minStart)&&minStart<Infinity){
+      if(batch.is_complete&&maxEnd>=minStart){
+        return {createdClock:formatClock(batch.created_at),range:formatClock(minStart)+" → "+formatClock(maxEnd),duration:formatDurationMs(maxEnd-minStart),running:false};
+      }
+      if(hasRunning){
+        return {createdClock:formatClock(batch.created_at),range:formatClock(minStart)+" 开始",duration:formatDurationMs(Date.now()-minStart),running:true};
+      }
+    }
+    return {createdClock:Number.isFinite(created)?formatClock(created):"—",range:"",duration:"",running:false};
+  }
+  function dayBucketFor(value){
+    const d=new Date(value);
+    if(Number.isNaN(d.getTime()))return "earlier";
+    const now=new Date();
+    const todayStart=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime();
+    const itemStart=new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
+    const diffDays=Math.round((todayStart-itemStart)/86400000);
+    if(diffDays<=0)return "today";
+    if(diffDays===1)return "yesterday";
+    if(diffDays===2)return "day_before";
+    return "earlier";
+  }
+  function renderTaskTimeCell(task){
+    const timing=getTaskTiming(task);
+    if(timing.duration&&!timing.running){
+      return '<div class="task-time-cell"><strong class="task-duration-badge">耗时 '+esc(timing.duration)+'</strong><span>'+esc(timing.startText)+' → '+esc(timing.endText)+'</span></div>';
+    }
+    if(timing.running&&timing.duration){
+      return '<div class="task-time-cell"><strong class="task-duration-badge running">已跑 '+esc(timing.duration)+'</strong><span>'+esc(timing.startText)+' 开始</span></div>';
+    }
+    return '<div class="task-time-cell"><span>'+esc(formatDate(task.updated_at||task.created_at))+'</span></div>';
+  }
   function openResultDetails(taskId){
     const task=tasks.find(item=>String(item.id)===String(taskId));if(!task)return;
     const dialog=$("result-detail-dialog"),message=String(task.message||"暂无结果说明"),sku=task.sku||taskTypeDisplay(task.task_type);
+    const timing=getTaskTiming(task);
+    const timePart=timing.duration?(timing.running?("开始 "+timing.startText+" · 已耗时 "+timing.duration):(timing.startText+" → "+timing.endText+" · 耗时 "+timing.duration)):formatDate(task.updated_at);
     $("result-detail-title").textContent=sku;
-    $("result-detail-subtitle").textContent=(task.shop_name||"未知店铺")+" · "+formatDate(task.updated_at);
+    $("result-detail-subtitle").textContent=(task.shop_name||"未知店铺")+" · "+timePart;
     $("result-detail-status").innerHTML='<span class="status '+esc(task.status)+'">'+esc(statusNames[task.status]||task.status)+'</span>';
     const rich=renderRichResultBody(task);
     $("result-detail-rich").innerHTML=rich.html;
@@ -437,8 +512,8 @@
     if(!loadedBatchIds.has(batch.batch_id)){content.innerHTML='<div class="batch-detail-notice">正在加载本批次商品明细…</div>';return}
     if(!items.length){content.innerHTML='<div class="batch-detail-notice">此批次没有商品明细。</div>';return}
     if(!filteredItems.length){content.innerHTML='<div class="batch-detail-notice">此批次没有符合当前筛选状态的商品。</div>';return}
-    const rows=filteredItems.map(task=>{const sku=task.sku||(task.task_type==="draft_box_publish"?"采集箱自动上架（"+((task.payload||{}).publish_count||"—")+" 条）":task.task_type==="shop_discount_check"?"检查店铺折扣":task.task_type==="erp_loss_order"?"ERP 亏损单处理":task.task_type==="infringement_check"?"侵权商品排查":task.task_type==="shopee_bid_adjustment"?"Shopee 竞价调整":"—");return '<tr><td>'+esc(sku)+'</td><td>'+esc(task.shop_name||"—")+'</td><td><span class="status '+esc(task.status)+'">'+esc(statusNames[task.status]||task.status)+'</span></td><td>'+esc(task.worker_id||"—")+'</td><td>'+esc(formatDate(task.updated_at))+'</td><td><button class="batch-detail-result" type="button" data-result-detail-id="'+esc(task.id)+'" title="查看完整结果说明">'+renderInlineResultCell(task)+'</button></td><td>'+renderRowControlButtons(task)+'</td></tr>'}).join("");
-    content.innerHTML='<div class="batch-detail-table-wrap"><table class="batch-detail-table"><thead><tr><th>SKU / 任务</th><th>目标店铺</th><th>状态</th><th>执行端</th><th>更新时间</th><th>结果说明</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div><p class="batch-detail-footnote">'+(batchStatusFilter?'筛选结果 '+filteredItems.length+' / '+items.length+' 条':'共 '+items.length+' 条')+' 商品任务明细</p>';
+    const rows=filteredItems.map(task=>{const sku=task.sku||(task.task_type==="draft_box_publish"?"采集箱自动上架（"+((task.payload||{}).publish_count||"—")+" 条）":task.task_type==="shop_discount_check"?"检查店铺折扣":task.task_type==="erp_loss_order"?"ERP 亏损单处理":task.task_type==="infringement_check"?"侵权商品排查":task.task_type==="shopee_bid_adjustment"?"Shopee 竞价调整":"—");return '<tr><td>'+esc(sku)+'</td><td>'+esc(task.shop_name||"—")+'</td><td><span class="status '+esc(task.status)+'">'+esc(statusNames[task.status]||task.status)+'</span></td><td>'+esc(task.worker_id||"—")+'</td><td>'+renderTaskTimeCell(task)+'</td><td><button class="batch-detail-result" type="button" data-result-detail-id="'+esc(task.id)+'" title="查看完整结果说明">'+renderInlineResultCell(task)+'</button></td><td>'+renderRowControlButtons(task)+'</td></tr>'}).join("");
+    content.innerHTML='<div class="batch-detail-table-wrap"><table class="batch-detail-table"><thead><tr><th>SKU / 任务</th><th>目标店铺</th><th>状态</th><th>执行端</th><th>执行时间</th><th>结果说明</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div><p class="batch-detail-footnote">'+(batchStatusFilter?'筛选结果 '+filteredItems.length+' / '+items.length+' 条':'共 '+items.length+' 条')+' 商品任务明细</p>';
   }
   async function openBatchDetails(batchId){
     const batch=batches.find(item=>item.batch_id===batchId);if(!batch)return;
@@ -450,12 +525,50 @@
       const current=batches.find(item=>item.batch_id===batchId);if(current&&dialog.open&&dialog.dataset.batchId===batchId)renderBatchDetails(current);
     }catch(error){if(dialog.open&&dialog.dataset.batchId===batchId)$("batch-detail-content").innerHTML='<div class="batch-detail-notice error">明细加载失败：'+esc(error.message)+'。关闭弹窗后可重新打开重试。</div>'}
   }
+  function renderBatchCardHtml(batch){
+    const taskType=batch.task_type==="product_link_assignment"?"分配产品链接到店铺采集箱":batch.task_type==="shopee_bid_adjustment"?"Shopee 竞价调整":batch.task_type==="draft_box_publish"?"采集箱自动上架":batch.task_type==="shop_discount_check"?"检查店铺折扣":batch.task_type==="erp_loss_order"?"ERP 亏损单处理":batch.task_type==="infringement_check"?"侵权商品排查":String(batch.task_type||"未标注任务类型");
+    const total=Number(batch.total||0),paused=Number(batch.paused||0),cancelled=Number(batch.cancelled||0),processed=Math.min(total,Number(batch.succeeded||0)+Number(batch.needs_attention||0)+cancelled),progress=total?Math.min(100,Math.round(processed*100/total)):0,info=batchStateInfo(batch),controls=renderBatchControlButtons(batch,""),timing=getBatchTiming(batch);
+    const timeMeta=timing.duration
+      ? (timing.running?'<span class="batch-time-chip running">执行中 · 已耗时 '+esc(timing.duration)+'</span>':'<span class="batch-time-chip">执行 '+esc(timing.range)+' · 耗时 '+esc(timing.duration)+'</span>')
+      : '<span class="batch-time-chip muted">提交时间 '+esc(timing.createdClock)+'</span>';
+    return '<div class="batch-summary-card"><button class="batch-summary '+(!batch.is_complete?'batch-summary-live ':'')+'" type="button" data-batch-id="'+esc(batch.batch_id)+'" aria-label="查看批次 '+esc(String(batch.batch_id).slice(0,12))+' 详情"><span class="batch-summary-top"><span class="batch-task-type">'+esc(taskType)+'</span><span class="batch-state '+info.cls+'">'+(!batch.is_complete&&batch.running?'<i></i>':'')+esc(info.label)+'</span></span><span class="batch-summary-title"><strong>批次 '+esc(String(batch.batch_id).slice(0,12))+'</strong><span>'+processed+' / '+total+' 项 · '+progress+'%</span></span><span class="batch-time-row">'+timeMeta+'</span><span class="batch-progress"><i style="width:'+progress+'%"></i></span><span class="batch-summary-counts"><span>排队 '+Number(batch.queued||0)+'</span>'+(paused?'<span>暂停 '+paused+'</span>':'')+'<span>执行中 '+Number(batch.running||0)+'</span><span>已完成 '+Number(batch.succeeded||0)+'</span><span>需处理 '+Number(batch.needs_attention||0)+'</span>'+(cancelled?'<span>已取消 '+cancelled+'</span>':'')+'</span></button>'+(controls?'<div class="batch-card-controls">'+controls+'</div>':'')+'</div>';
+  }
   function renderTasks(){
     const daily=recentBatches().sort((left,right)=>String(right.created_at||"").localeCompare(String(left.created_at||""))),counts={queued:0,running:0,succeeded:0,needs_attention:0};daily.forEach(batch=>{for(const key of Object.keys(counts))counts[key]+=Number(batch[key]||0)});
     $("metric-queued").textContent=counts.queued;$("metric-running").textContent=counts.running;$("metric-succeeded").textContent=counts.succeeded;$("metric-attention").textContent=counts.needs_attention;
-    const cards=daily.map(batch=>{const taskType=batch.task_type==="product_link_assignment"?"分配产品链接到店铺采集箱":batch.task_type==="shopee_bid_adjustment"?"Shopee 竞价调整":batch.task_type==="draft_box_publish"?"采集箱自动上架":batch.task_type==="shop_discount_check"?"检查店铺折扣":batch.task_type==="erp_loss_order"?"ERP 亏损单处理":batch.task_type==="infringement_check"?"侵权商品排查":String(batch.task_type||"未标注任务类型"),total=Number(batch.total||0),paused=Number(batch.paused||0),cancelled=Number(batch.cancelled||0),processed=Math.min(total,Number(batch.succeeded||0)+Number(batch.needs_attention||0)+cancelled),progress=total?Math.min(100,Math.round(processed*100/total)):0,info=batchStateInfo(batch),controls=renderBatchControlButtons(batch,"");return '<div class="batch-summary-card"><button class="batch-summary '+(!batch.is_complete?'batch-summary-live ':'')+'" type="button" data-batch-id="'+esc(batch.batch_id)+'" aria-label="查看批次 '+esc(String(batch.batch_id).slice(0,12))+' 详情"><span class="batch-summary-top"><span class="batch-task-type">'+esc(taskType)+'</span><span class="batch-state '+info.cls+'">'+(!batch.is_complete&&batch.running?'<i></i>':'')+esc(info.label)+'</span></span><span class="batch-summary-title"><strong>批次 '+esc(String(batch.batch_id).slice(0,12))+'</strong><span>'+esc(formatDate(batch.created_at))+' · '+processed+' / '+total+' 项 · '+progress+'%</span></span><span class="batch-progress"><i style="width:'+progress+'%"></i></span><span class="batch-summary-counts"><span>排队 '+Number(batch.queued||0)+'</span>'+(paused?'<span>暂停 '+paused+'</span>':'')+'<span>执行中 '+Number(batch.running||0)+'</span><span>已完成 '+Number(batch.succeeded||0)+'</span><span>需处理 '+Number(batch.needs_attention||0)+'</span>'+(cancelled?'<span>已取消 '+cancelled+'</span>':'')+'</span></button>'+(controls?'<div class="batch-card-controls">'+controls+'</div>':'')+'</div>'}).join("");
-    const now=new Date(), startDay=new Date(now.getFullYear(),now.getMonth(),now.getDate()-(RECENT_RECORD_DAYS-1)), fmtDay=d=>d.toLocaleDateString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit"});
-    $("batch-summaries").innerHTML='<div class="batch-day-heading"><div><h3>近 '+RECENT_RECORD_DAYS+' 天批次</h3><span>'+fmtDay(startDay)+' — '+fmtDay(now)+' · '+daily.length+' 个批次</span></div></div>'+(cards?'<div class="batch-active-list">'+cards+'</div>':'<div class="batch-summary-empty">近 '+RECENT_RECORD_DAYS+' 天还没有任务批次。</div>');
+    const now=new Date(), fmtDay=d=>d.toLocaleDateString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit"});
+    const dayDate=offset=>new Date(now.getFullYear(),now.getMonth(),now.getDate()-offset);
+    const groups=[
+      {key:"today",label:"今天",dateText:fmtDay(dayDate(0)),items:[]},
+      {key:"yesterday",label:"昨天",dateText:fmtDay(dayDate(1)),items:[]},
+      {key:"day_before",label:"前天",dateText:fmtDay(dayDate(2)),items:[]},
+      {key:"earlier",label:"更早未完成",dateText:"进行中",items:[]},
+    ];
+    const byKey=Object.fromEntries(groups.map(g=>[g.key,g]));
+    daily.forEach(batch=>byKey[dayBucketFor(batch.created_at)].items.push(batch));
+    const tabs=[
+      {key:"all",label:"全部",count:daily.length},
+      {key:"today",label:"今天",count:byKey.today.items.length},
+      {key:"yesterday",label:"昨天",count:byKey.yesterday.items.length},
+      {key:"day_before",label:"前天",count:byKey.day_before.items.length},
+    ];
+    if(byKey.earlier.items.length)tabs.push({key:"earlier",label:"更早未完成",count:byKey.earlier.items.length});
+    if(historyDayFilter!=="all"&&!tabs.some(t=>t.key===historyDayFilter))historyDayFilter="all";
+    const tabsHtml='<div class="history-day-tabs" role="tablist" aria-label="按日期筛选批次">'+tabs.map(t=>'<button class="history-day-tab'+(historyDayFilter===t.key?' active':'')+'" type="button" data-history-day="'+t.key+'" aria-pressed="'+String(historyDayFilter===t.key)+'">'+t.label+'<span>'+t.count+'</span></button>').join("")+'</div>';
+    let sectionsHtml="";
+    if(!daily.length){
+      sectionsHtml='<div class="batch-summary-empty">近 '+RECENT_RECORD_DAYS+' 天还没有任务批次。</div>';
+    }else{
+      const visibleGroups=groups.filter(g=>{
+        if(historyDayFilter!=="all")return g.key===historyDayFilter;
+        return g.key==="today"||g.items.length>0;
+      });
+      sectionsHtml=visibleGroups.map(g=>{
+        const body=g.items.length?'<div class="batch-active-list">'+g.items.map(renderBatchCardHtml).join("")+'</div>':'<div class="batch-day-empty">'+g.label+'还没有任务批次。</div>';
+        return '<section class="batch-day-section" data-day-section="'+g.key+'"><div class="batch-day-section-head"><h4>'+g.label+'</h4><span>'+g.dateText+' · '+g.items.length+' 个批次</span></div>'+body+'</section>';
+      }).join("");
+    }
+    $("batch-summaries").innerHTML='<div class="batch-day-heading"><div><h3>近 '+RECENT_RECORD_DAYS+' 天批次</h3><span>'+fmtDay(dayDate(RECENT_RECORD_DAYS-1))+' — '+fmtDay(now)+' · 共 '+daily.length+' 个批次</span></div>'+tabsHtml+'</div>'+sectionsHtml;
     const dialog=$("batch-detail-dialog");if(dialog.open&&dialog.dataset.batchId){const active=batches.find(batch=>batch.batch_id===dialog.dataset.batchId);if(active)renderBatchDetails(active)}
     renderHome();
   }
@@ -774,6 +887,7 @@
       }else{await runNow()}
       return;
     }
+    const dayBtn=event.target.closest("button[data-history-day]");if(dayBtn){historyDayFilter=dayBtn.dataset.historyDay||"all";renderTasks();return}
     const resultButton=event.target.closest("button[data-result-detail-id]");if(resultButton){event.stopPropagation();openResultDetails(resultButton.dataset.resultDetailId);return}
     const button=event.target.closest("button[data-batch-id]");if(button)openBatchDetails(button.dataset.batchId);
   });
