@@ -137,7 +137,7 @@
   async function request(path,options={}){if(IS_CLOUD_MODE)return cloudRequest(path,options);const headers={...(options.headers||{})};if(options.body)headers["Content-Type"]="application/json";const response=await fetch(path,{...options,headers,cache:"no-store"});const data=await response.json().catch(()=>({error:"服务响应格式异常"}));if(!response.ok)throw new Error(data.error||"请求失败（HTTP "+response.status+"）");return data}
   function showToast(message){const node=$("toast");node.textContent=message;node.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>node.classList.remove("show"),3500)}
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261223-day-time";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261223-shop-io";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -834,7 +834,169 @@
   async function submitErpLossTask(){const button=$("submit-batch"),result=$("form-result"),shop_ids=Array.from(document.querySelectorAll('input[name="shop"]:checked')).map(node=>node.value);result.hidden=true;if(!shop_ids.length)return showToast("至少选择一个已配置 ERP 店铺名的店铺");button.disabled=true;button.textContent="正在创建 ERP 亏损单任务…";try{const data=await request("/v1/erp-loss/batches",{method:"POST",body:JSON.stringify({shop_ids})});result.classList.remove("error");result.innerHTML='已提交 ERP 亏损单处理任务：<strong>'+data.tasks.length+'</strong> 个店铺；批次号 <code>'+esc(String(data.batch_id).slice(0,12))+'</code>。';result.hidden=false;await refresh();$("tasks").scrollIntoView({behavior:"smooth",block:"start"})}catch(error){result.classList.add("error");result.textContent="ERP 亏损单任务提交失败："+error.message;result.hidden=false}finally{button.disabled=false;button.textContent="提交执行任务　→"}}
   async function submitInfringementCheckTask(){const button=$("submit-batch"),result=$("form-result"),shop_ids=Array.from(document.querySelectorAll('input[name="shop"]:checked')).map(node=>node.value);result.hidden=true;if(!shop_ids.length)return showToast("至少选择一个已配置战斧店铺名的店铺");button.disabled=true;button.textContent="正在创建侵权排查任务…";try{const data=await request("/v1/infringement-check/batches",{method:"POST",body:JSON.stringify({shop_ids})});result.classList.remove("error");result.innerHTML='已提交侵权商品排查任务：<strong>'+data.tasks.length+'</strong> 个店铺；批次号 <code>'+esc(String(data.batch_id).slice(0,12))+'</code>。';result.hidden=false;await refresh();$("tasks").scrollIntoView({behavior:"smooth",block:"start"})}catch(error){result.classList.add("error");result.textContent="侵权排查任务提交失败："+error.message;result.hidden=false}finally{button.disabled=false;button.textContent="提交执行任务　→"}}
   $("task-type").addEventListener("change",updateTaskMode);document.querySelectorAll("[data-task-plan]").forEach(button=>button.addEventListener("click",()=>{$("task-type").value=button.dataset.taskPlan;document.querySelectorAll("[data-task-plan]").forEach(item=>{const active=item===button;item.classList.toggle("active",active);item.setAttribute("aria-pressed",String(active))});updateTaskMode()}));$("shop-select-all")?.addEventListener("click",()=>{const enabled=Array.from(document.querySelectorAll('#shop-list input[name="shop"]:not(:disabled)'));if(!enabled.length)return;const shouldSelectAll=!enabled.every(input=>input.checked);enabled.forEach(input=>{input.checked=shouldSelectAll});updateShopSelectAllState()});$("shop-list").addEventListener("change",event=>{if(event.target.matches('input[name="shop"]'))updateShopSelectAllState()});updateTaskMode();
-  $("shop-manage").addEventListener("click",()=>openShopEditor(null));$("shop-cancel").addEventListener("click",closeShopEditor);$("delete-shop-close").addEventListener("click",()=>$("delete-shop-dialog").close());$("delete-shop-cancel").addEventListener("click",()=>$("delete-shop-dialog").close());$("delete-shop-dialog").addEventListener("close",()=>{deletingShop=null;deleteInFlight=false;deleteShopDialog.dataset.shopId=""});const deleteShopDialog=$("delete-shop-dialog");deleteShopDialog.addEventListener("click",async event=>{if(!event.target.closest("#delete-shop-confirm"))return;const shop=deletingShop||shops.find(item=>String(item.id)===deleteShopDialog.dataset.shopId);const button=$("delete-shop-confirm"),errorNode=$("delete-shop-error");if(!shop){errorNode.textContent="店铺信息已失效，请关闭后重新操作。";return}if(deleteInFlight)return;deletingShop=shop;deleteInFlight=true;button.disabled=true;button.textContent="正在删除…";errorNode.textContent="正在提交删除请求…";try{await request("/v1/shops/"+encodeURIComponent(shop.id),{method:"DELETE"});deleteShopDialog.close();await refresh();showToast("店铺及其历史任务已删除")}catch(error){if(deleteShopDialog.open){errorNode.textContent=error.message;button.disabled=false;button.textContent="删除店铺";deleteInFlight=false}else showToast(error.message)}});$("shop-config-list").addEventListener("click",async event=>{const edit=event.target.closest("[data-edit-shop]"),remove=event.target.closest("[data-delete-shop]");if(edit){const shop=shops.find(item=>String(item.id)===edit.dataset.editShop);if(shop)openShopEditor(shop);return}if(remove){const shop=shops.find(item=>String(item.id)===remove.dataset.deleteShop);if(shop)openShopDeleteDialog(shop)}});$("shop-save").addEventListener("click",async()=>{const name=$("shop-name").value.trim(),zhanfu_name=$("shop-zhanfu-name").value.trim(),sku_prefix=$("shop-sku-prefix").value.trim(),isEditing=Boolean(editingShopId);if(!name)return showToast("请填写店小秘店铺名称");const path=isEditing?"/v1/shops/"+encodeURIComponent(editingShopId):"/v1/shops";try{await request(path,{method:"POST",body:JSON.stringify({name,zhanfu_name,site:$("shop-site").value,erp_name:$("shop-erp-name").value.trim(),sku_prefix})});closeShopEditor();await refresh();showToast(isEditing?"店铺配置已更新":"店铺映射已保存")}catch(error){showToast(error.message)}});
+  $("shop-manage").addEventListener("click",()=>openShopEditor(null));$("shop-cancel").addEventListener("click",closeShopEditor);
+  const SHOP_CSV_HEADERS=["店小秘店铺名","站点","SKU前缀","战斧店铺名","ERP店铺名"];
+  const SITE_ALIAS_MAP={"菲律宾":"菲律宾","菲":"菲律宾","ph":"菲律宾","philippines":"菲律宾","马来西亚":"马来西亚","马来":"马来西亚","my":"马来西亚","malaysia":"马来西亚","印度尼西亚":"印度尼西亚","印尼":"印度尼西亚","id":"印度尼西亚","indonesia":"印度尼西亚","泰国":"泰国","泰":"泰国","th":"泰国","thailand":"泰国","越南":"越南","越":"越南","vn":"越南","vietnam":"越南"};
+  function normalizeImportSite(raw){
+    const text=String(raw||"").trim();
+    if(!text)return "";
+    return SITE_ALIAS_MAP[text.toLowerCase()]||SITE_ALIAS_MAP[text]||"";
+  }
+  function csvCell(value){
+    const s=String(value??"");
+    return /[",\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;
+  }
+  function triggerCsvDownload(filename,rows){
+    const content="\uFEFF"+rows.map(r=>r.map(csvCell).join(",")).join("\r\n")+"\r\n";
+    const blob=new Blob([content],{type:"text/csv;charset=utf-8"});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement("a");a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),4000);
+  }
+  function downloadShopTemplate(){
+    triggerCsvDownload("店铺批量导入模板.csv",[
+      SHOP_CSV_HEADERS,
+      ["ls7r_ulxtk菲律宾本土号","菲律宾","AB1","ls7r_ulxtk","一组科捷菲律宾-ls7r_ulxtk"],
+      ["示例印尼店铺-可删除","印度尼西亚","HF4","示例战斧名","示例ERP店铺名"],
+    ]);
+    showToast("已开始下载「店铺批量导入模板.csv」（可用 Excel 打开填写）");
+  }
+  function exportCurrentShopsCsv(){
+    if(!shops.length)return showToast("当前还没有可导出的店铺配置");
+    const stamp=new Date().toISOString().slice(0,10);
+    const rows=[SHOP_CSV_HEADERS,...shops.map(s=>[s.name||"",s.site||"菲律宾",s.sku_prefix||"",s.zhanfu_name||"",s.erp_name||""])];
+    triggerCsvDownload("店铺配置导出_"+stamp+".csv",rows);
+    showToast("已导出 "+shops.length+" 个店铺配置（CSV 表格）");
+  }
+  function parseDelimitedTable(text){
+    const clean=String(text||"").replace(/^\uFEFF/,"").replace(/\r\n/g,"\n").replace(/\r/g,"\n");
+    const firstNonEmpty=clean.split("\n").find(line=>line.trim());
+    if(!firstNonEmpty)return [];
+    const delimiter=firstNonEmpty.includes("\t")?"\t":",";
+    const rows=[];let row=[],cell="",inQuotes=false;
+    for(let i=0;i<clean.length;i++){
+      const ch=clean[i];
+      if(inQuotes){
+        if(ch==='"'){if(clean[i+1]==='"'){cell+='"';i++}else inQuotes=false}
+        else cell+=ch;
+      }else if(ch==='"'&&!cell){inQuotes=true}
+      else if(ch===delimiter){row.push(cell.trim());cell=""}
+      else if(ch==="\n"){row.push(cell.trim());if(row.some(Boolean))rows.push(row);row=[];cell=""}
+      else cell+=ch;
+    }
+    row.push(cell.trim());
+    if(row.some(Boolean))rows.push(row);
+    return rows;
+  }
+  function detectShopColumnMap(headerRow){
+    const map={name:-1,site:-1,sku_prefix:-1,zhanfu_name:-1,erp_name:-1};
+    headerRow.forEach((raw,idx)=>{
+      const k=String(raw||"").replace(/\s+/g,"").toLowerCase();
+      if(map.name<0&&/^(店小秘店铺名|店小秘店铺名称|店铺名称|店铺名|name|shop_name)$/.test(k))map.name=idx;
+      else if(map.site<0&&/^(站点|国家|site)$/.test(k))map.site=idx;
+      else if(map.sku_prefix<0&&/^(sku前缀|前缀|货号前缀|sku_prefix|prefix)$/.test(k))map.sku_prefix=idx;
+      else if(map.zhanfu_name<0&&/^(战斧店铺名|对应战斧店铺名|战斧名称|战斧名|zhanfu_name|zhanfu)$/.test(k))map.zhanfu_name=idx;
+      else if(map.erp_name<0&&/^(erp店铺名|erp名称|erp|erp_name)$/.test(k))map.erp_name=idx;
+    });
+    const matched=Object.values(map).filter(v=>v>=0).length;
+    return matched>=2?map:null;
+  }
+  let parsedShopImportItems=[];
+  function renderShopImportPreview(){
+    const raw=$("shop-import-paste").value, preview=$("shop-import-preview"), confirmBtn=$("shop-import-confirm"), fb=$("shop-import-feedback");
+    fb.className="login-feedback";fb.textContent="";
+    const rows=parseDelimitedTable(raw);
+    if(!rows.length){parsedShopImportItems=[];preview.hidden=true;confirmBtn.disabled=true;return}
+    const detected=detectShopColumnMap(rows[0]);
+    const colMap=detected||{name:0,site:1,sku_prefix:2,zhanfu_name:3,erp_name:4};
+    const dataRows=detected?rows.slice(1):rows;
+    const keepExisting=$("shop-import-keep-existing").checked;
+    const existingByName=new Map(shops.map(s=>[String(s.name||"").trim(),s]));
+    const items=[], seenNames=new Set();
+    dataRows.forEach((cols,idx)=>{
+      const lineNo=idx+(detected?2:1);
+      const get=i=>i>=0&&i<cols.length?String(cols[i]||"").trim():"";
+      const name=get(colMap.name), rawSite=get(colMap.site), rawPrefix=get(colMap.sku_prefix), rawZhanfu=get(colMap.zhanfu_name), rawErp=get(colMap.erp_name);
+      if(!name||name.startsWith("示例")){
+        if(name.startsWith("示例"))return;
+        items.push({lineNo,valid:false,mode:"error",name:"（空）",site:rawSite,sku_prefix:rawPrefix,zhanfu_name:rawZhanfu,erp_name:rawErp,error:"缺少店小秘店铺名"});
+        return;
+      }
+      if(name.length>120){items.push({lineNo,valid:false,mode:"error",name,site:rawSite,sku_prefix:rawPrefix,zhanfu_name:rawZhanfu,erp_name:rawErp,error:"店铺名超过 120 字符"});return}
+      const existing=existingByName.get(name);
+      const normSite=rawSite?normalizeImportSite(rawSite):(existing&&keepExisting?(existing.site||"菲律宾"):"菲律宾");
+      if(rawSite&&!normSite){items.push({lineNo,valid:false,mode:"error",name,site:rawSite,sku_prefix:rawPrefix,zhanfu_name:rawZhanfu,erp_name:rawErp,error:"不支持的站点「"+rawSite+"」"});return}
+      const sku_prefix=(!rawPrefix&&existing&&keepExisting)?(existing.sku_prefix||""):rawPrefix;
+      const zhanfu_name=(!rawZhanfu&&existing&&keepExisting)?(existing.zhanfu_name||""):rawZhanfu;
+      const erp_name=(!rawErp&&existing&&keepExisting)?(existing.erp_name||""):rawErp;
+      if(sku_prefix.length>40){items.push({lineNo,valid:false,mode:"error",name,site:normSite,sku_prefix,zhanfu_name,erp_name,error:"SKU 前缀超过 40 字符"});return}
+      const isDup=seenNames.has(name);seenNames.add(name);
+      items.push({lineNo,valid:true,mode:existing?"update":"create",isDup,name,site:normSite||"菲律宾",sku_prefix,zhanfu_name,erp_name,error:""});
+    });
+    parsedShopImportItems=items;
+    const validItems=items.filter(x=>x.valid), createN=validItems.filter(x=>x.mode==="create").length, updateN=validItems.filter(x=>x.mode==="update").length, errN=items.length-validItems.length;
+    preview.innerHTML='<div class="shop-import-summary"><span>解析共 '+items.length+' 行</span><span class="result-inline-pill ok">新增 '+createN+'</span><span class="result-inline-pill info">更新 '+updateN+'</span>'+(errN?'<span class="result-inline-pill err">异常跳过 '+errN+'</span>':'')+'</div><div class="shop-import-table-wrap"><table class="result-table"><thead><tr><th>行</th><th>操作</th><th>店小秘店铺名</th><th>站点</th><th>SKU 前缀</th><th>战斧店铺名</th><th>ERP 店铺名</th></tr></thead><tbody>'+items.map(it=>'<tr><td>'+it.lineNo+'</td><td>'+(it.valid?'<span class="result-inline-pill '+(it.mode==="create"?"ok":"info")+'">'+(it.mode==="create"?"新增":"更新")+'</span>':'<span class="result-inline-pill err">跳过</span>')+'</td><td>'+esc(it.name)+(it.error?'<div style="color:#c42828;font-size:11px">'+esc(it.error)+'</div>':'')+'</td><td>'+esc(it.site||"—")+'</td><td>'+esc(it.sku_prefix||"—")+'</td><td>'+esc(it.zhanfu_name||"—")+'</td><td>'+esc(it.erp_name||"—")+'</td></tr>').join("")+'</tbody></table></div>';
+    preview.hidden=false;
+    confirmBtn.disabled=!validItems.length;
+    confirmBtn.textContent=validItems.length?"确认导入 "+validItems.length+" 个店铺":"确认批量导入";
+  }
+  $("shop-download-tpl")?.addEventListener("click",downloadShopTemplate);
+  $("shop-import-dl-tpl")?.addEventListener("click",downloadShopTemplate);
+  $("shop-export-csv")?.addEventListener("click",exportCurrentShopsCsv);
+  $("shop-import-copy-tpl")?.addEventListener("click",async()=>{
+    const tsv=[SHOP_CSV_HEADERS.join("\t"),"ls7r_ulxtk菲律宾本土号\t菲律宾\tAB1\tls7r_ulxtk\t一组科捷菲律宾-ls7r_ulxtk"].join("\n");
+    try{await navigator.clipboard.writeText(tsv);showToast("已复制 Excel 表头与示例行，可直接粘贴到 Excel A1 单元格")}
+    catch{showToast("复制失败，请点击下载 CSV 模板")}
+  });
+  $("shop-import-open")?.addEventListener("click",()=>{
+    $("shop-import-paste").value="";$("shop-import-file").value="";$("shop-import-preview").hidden=true;$("shop-import-feedback").textContent="";$("shop-import-confirm").disabled=true;$("shop-import-confirm").textContent="确认批量导入";parsedShopImportItems=[];
+    $("shop-import-dialog").showModal();
+  });
+  $("shop-import-close")?.addEventListener("click",()=>$("shop-import-dialog").close());
+  $("shop-import-cancel")?.addEventListener("click",()=>$("shop-import-dialog").close());
+  $("shop-import-dialog")?.addEventListener("click",e=>{if(e.target===$("shop-import-dialog"))$("shop-import-dialog").close()});
+  $("shop-import-paste")?.addEventListener("input",renderShopImportPreview);
+  $("shop-import-keep-existing")?.addEventListener("change",renderShopImportPreview);
+  $("shop-import-file")?.addEventListener("change",async e=>{
+    const file=e.target.files&&e.target.files[0];if(!file)return;
+    try{
+      const buf=await file.arrayBuffer();
+      let text=new TextDecoder("utf-8").decode(buf);
+      if(text.includes("\uFFFD")){try{text=new TextDecoder("gb18030").decode(buf)}catch{}}
+      $("shop-import-paste").value=text;
+      renderShopImportPreview();
+    }catch(err){showToast("读取 CSV 文件失败："+err.message)}
+  });
+  $("shop-import-confirm")?.addEventListener("click",async()=>{
+    const valid=parsedShopImportItems.filter(x=>x.valid);
+    if(!valid.length)return;
+    const btn=$("shop-import-confirm"), fb=$("shop-import-feedback");
+    btn.disabled=true;fb.className="login-feedback";
+    let okCount=0;const failed=[];
+    try{
+      for(let i=0;i<valid.length;i++){
+        const item=valid[i];
+        btn.textContent="正在导入 "+(i+1)+"/"+valid.length+"…";
+        fb.textContent="正在保存："+item.name+"（"+(i+1)+"/"+valid.length+"）";
+        try{
+          await request("/v1/shops",{method:"POST",body:JSON.stringify({name:item.name,zhanfu_name:item.zhanfu_name,site:item.site,erp_name:item.erp_name,sku_prefix:item.sku_prefix})});
+          okCount++;
+        }catch(err){failed.push(item.name+"："+err.message)}
+      }
+      await refresh();
+      if(failed.length){
+        fb.className="login-feedback error";
+        fb.textContent="成功导入 "+okCount+" 个，失败 "+failed.length+" 个："+failed.slice(0,4).join("；");
+        btn.disabled=false;btn.textContent="重新导入";
+      }else{
+        $("shop-import-dialog").close();
+        showToast("已成功批量导入 "+okCount+" 个店铺配置");
+      }
+    }catch(err){
+      fb.className="login-feedback error";fb.textContent="导入中止："+err.message;
+      btn.disabled=false;btn.textContent="确认批量导入";
+    }
+  });$("delete-shop-close").addEventListener("click",()=>$("delete-shop-dialog").close());$("delete-shop-cancel").addEventListener("click",()=>$("delete-shop-dialog").close());$("delete-shop-dialog").addEventListener("close",()=>{deletingShop=null;deleteInFlight=false;deleteShopDialog.dataset.shopId=""});const deleteShopDialog=$("delete-shop-dialog");deleteShopDialog.addEventListener("click",async event=>{if(!event.target.closest("#delete-shop-confirm"))return;const shop=deletingShop||shops.find(item=>String(item.id)===deleteShopDialog.dataset.shopId);const button=$("delete-shop-confirm"),errorNode=$("delete-shop-error");if(!shop){errorNode.textContent="店铺信息已失效，请关闭后重新操作。";return}if(deleteInFlight)return;deletingShop=shop;deleteInFlight=true;button.disabled=true;button.textContent="正在删除…";errorNode.textContent="正在提交删除请求…";try{await request("/v1/shops/"+encodeURIComponent(shop.id),{method:"DELETE"});deleteShopDialog.close();await refresh();showToast("店铺及其历史任务已删除")}catch(error){if(deleteShopDialog.open){errorNode.textContent=error.message;button.disabled=false;button.textContent="删除店铺";deleteInFlight=false}else showToast(error.message)}});$("shop-config-list").addEventListener("click",async event=>{const edit=event.target.closest("[data-edit-shop]"),remove=event.target.closest("[data-delete-shop]");if(edit){const shop=shops.find(item=>String(item.id)===edit.dataset.editShop);if(shop)openShopEditor(shop);return}if(remove){const shop=shops.find(item=>String(item.id)===remove.dataset.deleteShop);if(shop)openShopDeleteDialog(shop)}});$("shop-save").addEventListener("click",async()=>{const name=$("shop-name").value.trim(),zhanfu_name=$("shop-zhanfu-name").value.trim(),sku_prefix=$("shop-sku-prefix").value.trim(),isEditing=Boolean(editingShopId);if(!name)return showToast("请填写店小秘店铺名称");const path=isEditing?"/v1/shops/"+encodeURIComponent(editingShopId):"/v1/shops";try{await request(path,{method:"POST",body:JSON.stringify({name,zhanfu_name,site:$("shop-site").value,erp_name:$("shop-erp-name").value.trim(),sku_prefix})});closeShopEditor();await refresh();showToast(isEditing?"店铺配置已更新":"店铺映射已保存")}catch(error){showToast(error.message)}});
   document.querySelectorAll("[data-view-link]").forEach(link=>link.addEventListener("click",()=>{const view=link.dataset.viewLink;document.body.dataset.view=view;$("shop-config").hidden=view!=="shops";document.querySelectorAll("[data-view-link]").forEach(item=>item.classList.toggle("active",item.dataset.viewLink===view));const title=document.querySelector(".topbar h1");if(title)title.textContent=view==="shops"?"管理运营店铺配置":view==="history"?"任务执行记录":"把重复操作，交给执行端";if(view==="shops")renderShopConfig()}));  $("batch-form").addEventListener("submit",async event=>{
     event.preventDefault();
     if(!$("task-type").value)return showToast("请先选择运营计划");if($("task-type").value==="shopee_bid_adjustment"){await submitBidTask();return}if($("task-type").value==="draft_box_publish"){await submitDraftPublishTask();return}if($("task-type").value==="shop_discount_check"){await submitDiscountCheckTask();return}if($("task-type").value==="erp_loss_order"){await submitErpLossTask();return}if($("task-type").value==="infringement_check"){await submitInfringementCheckTask();return}
