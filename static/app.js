@@ -144,8 +144,55 @@
   }
   async function request(path,options={}){if(IS_CLOUD_MODE)return cloudRequest(path,options);const headers={...(options.headers||{})};if(options.body)headers["Content-Type"]="application/json";const response=await fetch(path,{...options,headers,cache:"no-store"});const data=await response.json().catch(()=>({error:"服务响应格式异常"}));if(!response.ok)throw new Error(data.error||"请求失败（HTTP "+response.status+"）");return data}
   function showToast(message){const node=$("toast");node.textContent=message;node.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>node.classList.remove("show"),3500)}
+  function flashCopyButton(btn,doneLabel="✓ 已复制"){
+    if(!btn)return;
+    if(!btn.dataset.origLabel)btn.dataset.origLabel=btn.textContent;
+    btn.textContent=doneLabel;
+    btn.classList.add("is-copied");
+    clearTimeout(btn._copyResetTimer);
+    btn._copyResetTimer=setTimeout(()=>{
+      btn.textContent=btn.dataset.origLabel||btn.textContent;
+      btn.classList.remove("is-copied");
+    },1800);
+  }
+  async function copyTextReliable(text,triggerBtn=null,toastMsg="已复制"){
+    const value=String(text??"");
+    if(!value){showToast("没有可复制的内容");return false}
+    let copied=false;
+    if(!IS_CLOUD_MODE){
+      try{
+        await request("/v1/clipboard",{method:"POST",body:JSON.stringify({text:value})});
+        copied=true;
+      }catch{}
+    }
+    if(!copied&&navigator.clipboard&&typeof navigator.clipboard.writeText==="function"){
+      try{await navigator.clipboard.writeText(value);copied=true}catch{}
+    }
+    if(!copied){
+      try{
+        const host=(triggerBtn&&triggerBtn.closest("dialog[open]"))||document.querySelector("dialog[open]")||document.body;
+        const ta=document.createElement("textarea");
+        ta.value=value;
+        ta.setAttribute("readonly","");
+        ta.style.cssText="position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none";
+        host.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0,value.length);
+        copied=Boolean(document.execCommand&&document.execCommand("copy"));
+        ta.remove();
+      }catch{}
+    }
+    if(copied){
+      flashCopyButton(triggerBtn);
+      showToast(toastMsg);
+      return true;
+    }
+    showToast("复制失败，请展开下方原始结果文本手动复制");
+    return false;
+  }
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261224-ads-audit";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261224-copy-fix";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -297,8 +344,9 @@
             key,
             table:{
               title:title+"（共 "+list.length+" 条，按美金花费降序）",
-              copyLabel:"一键复制当前商品 ID",
+              copyLabel:"复制当前商品 ID",
               copyText:Array.from(new Set(list.map(x=>x.id))).join("\n"),
+              filterPlaceholder:"筛选 ID / 来源…",
               headers:["#","商品 ID（点按复制）","广告来源","点击数","点击率","转化率","花费 (USD)","订单数","实际投产"],
               rows:toTableRows(list),
             },
@@ -516,20 +564,23 @@
   }
   function renderResultTableSection(t,filterText=""){
     const q=String(filterText||"").trim().toUpperCase();
-    const visibleRows=q?t.rows.filter(r=>r.some(cell=>{
-      const v=cell&&typeof cell==="object"?(cell.code||cell.pill||""):String(cell??"");
-      return String(v).toUpperCase().includes(q);
-    })):t.rows;
+    const cellPlain=cell=>cell&&typeof cell==="object"?String(cell.code||cell.pill||""):String(cell??"");
+    const visibleRows=q?t.rows.filter(r=>r.some(cell=>cellPlain(cell).toUpperCase().includes(q))):t.rows;
     const headHtml='<tr>'+t.headers.map(h=>'<th>'+esc(h)+'</th>').join("")+'</tr>';
     const bodyHtml=visibleRows.length?visibleRows.map(r=>'<tr>'+r.map(cell=>{
       if(cell&&typeof cell==="object"&&cell.code)return '<td><button class="result-code-btn" type="button" data-copy-text="'+esc(cell.code)+'" title="点击复制">'+esc(cell.code)+'</button></td>';
       if(cell&&typeof cell==="object"&&cell.pill)return '<td><span class="result-inline-pill '+(cell.tone||"")+'">'+esc(cell.pill)+'</span></td>';
       return '<td>'+esc(String(cell??""))+'</td>';
-    }).join("")+'</tr>').join(""):'<tr><td colspan="'+t.headers.length+'" class="result-empty-row">没有匹配“'+esc(filterText)+'”的 SKU</td></tr>';
+    }).join("")+'</tr>').join(""):'<tr><td colspan="'+t.headers.length+'" class="result-empty-row">没有匹配“'+esc(filterText)+'”的记录</td></tr>';
     const copyCodes=visibleRows.map(r=>{const c=r.find(cell=>cell&&typeof cell==="object"&&cell.code);return c?c.code:""}).filter(Boolean);
-    const effectiveCopy=q?copyCodes.join("\n"):(t.copyText||"");
-    const searchHtml=t.rows.length>10?'<input class="result-filter-input" type="search" data-result-filter value="'+esc(filterText)+'" placeholder="筛选 SKU…">':"";
-    return '<section class="result-section"><div class="result-section-head"><h3>'+esc(t.title)+(q?'（筛选命中 '+visibleRows.length+' 条）':'')+'</h3><div class="result-section-tools">'+searchHtml+(effectiveCopy?'<button class="result-mini-btn" type="button" data-copy-text="'+esc(effectiveCopy)+'">'+esc(q?"复制筛选结果 SKU":(t.copyLabel||"一键复制"))+'</button>':'')+'</div></div><div class="result-table-wrap"><table class="result-table"><thead>'+headHtml+'</thead><tbody>'+bodyHtml+'</tbody></table></div></section>';
+    const effectiveCopy=q?Array.from(new Set(copyCodes)).join("\n"):(t.copyText||"");
+    const cleanHeaders=t.headers.map(h=>String(h||"").replace(/（点按复制）/g,"").replace(/\t|\r|\n/g," ").trim());
+    const tsvAll=visibleRows.length?[cleanHeaders.join("\t"),...visibleRows.map(r=>r.map(c=>cellPlain(c).replace(/\t|\r|\n/g," ").trim()).join("\t"))].join("\n"):"";
+    const placeholder=t.filterPlaceholder||"筛选 SKU…";
+    const searchHtml=t.rows.length>10?'<input class="result-filter-input" type="search" data-result-filter value="'+esc(filterText)+'" placeholder="'+esc(placeholder)+'">':"";
+    const copyAllBtn=tsvAll?'<button class="result-mini-btn result-mini-btn-primary" type="button" data-copy-text="'+esc(tsvAll)+'" data-copy-kind="table">复制全部结果（可粘 Excel）</button>':"";
+    const copyIdBtn=effectiveCopy?'<button class="result-mini-btn" type="button" data-copy-text="'+esc(effectiveCopy)+'">'+esc(q?"复制筛选结果 ID/SKU":(t.copyLabel||"一键复制"))+'</button>':"";
+    return '<section class="result-section"><div class="result-section-head"><h3>'+esc(t.title)+(q?'（筛选命中 '+visibleRows.length+' 条）':'')+'</h3><div class="result-section-tools">'+searchHtml+copyAllBtn+copyIdBtn+'</div></div><div class="result-table-wrap"><table class="result-table"><thead>'+headHtml+'</thead><tbody>'+bodyHtml+'</tbody></table></div></section>';
   }
   function renderRichResultBody(task,activeTabKey="",filterText=""){
     const parsed=parseTaskResult(task), parts=[];
@@ -1190,10 +1241,9 @@
   $("shop-download-tpl")?.addEventListener("click",downloadShopTemplate);
   $("shop-import-dl-tpl")?.addEventListener("click",downloadShopTemplate);
   $("shop-export-csv")?.addEventListener("click",exportCurrentShopsCsv);
-  $("shop-import-copy-tpl")?.addEventListener("click",async()=>{
+  $("shop-import-copy-tpl")?.addEventListener("click",async event=>{
     const tsv=[SHOP_CSV_HEADERS.join("\t"),"ls7r_ulxtk菲律宾本土号\t菲律宾\tAB1\tls7r_ulxtk\t一组科捷菲律宾-ls7r_ulxtk"].join("\n");
-    try{await navigator.clipboard.writeText(tsv);showToast("已复制 Excel 表头与示例行，可直接粘贴到 Excel A1 单元格")}
-    catch{showToast("复制失败，请点击下载 CSV 模板")}
+    await copyTextReliable(tsv,event.currentTarget,"已复制 Excel 表头与示例行，可直接粘贴到 Excel A1 单元格");
   });
   $("shop-import-open")?.addEventListener("click",()=>{
     $("shop-import-paste").value="";$("shop-import-file").value="";$("shop-import-preview").hidden=true;$("shop-import-feedback").textContent="";$("shop-import-confirm").disabled=true;$("shop-import-confirm").textContent="确认批量导入";parsedShopImportItems=[];
@@ -1325,8 +1375,10 @@
     const copyBtn=event.target.closest("[data-copy-text]");
     if(copyBtn){
       const text=copyBtn.dataset.copyText||"";
-      try{await navigator.clipboard.writeText(text);showToast(text.includes("\n")?"已复制全部 "+text.split("\n").length+" 条编号":"已复制："+text)}
-      catch{showToast("复制失败，请手动复制")}
+      const isTable=copyBtn.dataset.copyKind==="table";
+      const lineCount=text.split("\n").length;
+      const msg=isTable?("已复制全部 "+Math.max(0,lineCount-1)+" 条结果，可直接粘贴到 Excel"):(text.includes("\n")?"已复制全部 "+lineCount+" 条编号":"已复制："+text);
+      await copyTextReliable(text,copyBtn,msg);
     }
   });
   $("result-detail-dialog").addEventListener("input",event=>{
@@ -1340,7 +1392,9 @@
     const nextInput=$("result-detail-rich").querySelector("[data-result-filter]");
     if(nextInput){nextInput.focus();if(pos!=null)nextInput.setSelectionRange(pos,pos)}
   });
-  $("result-detail-copy").addEventListener("click",async()=>{try{await navigator.clipboard.writeText($("result-detail-dialog").dataset.message||"");showToast("结果说明已复制")}catch{showToast("复制失败，请手动选择详情文本")}});
+  $("result-detail-copy").addEventListener("click",async event=>{
+    await copyTextReliable($("result-detail-dialog").dataset.message||"",event.currentTarget,"全部结果详情已复制");
+  });
 })();
 
 
