@@ -1,6 +1,6 @@
 (function(){
   const $=id=>document.getElementById(id), statusNames={queued:"排队中",paused:"已暂停",running:"执行中",succeeded:"已完成",needs_attention:"需运营处理",cancelled:"已取消"};
-  let loggedIn=false, shops=[], productCategories=[], tasks=[], batches=[], toastTimer, refreshInFlight=false, refreshPending=false, realtimeSource=null, batchesInitialized=false, editingShopId=null, editingCategoryId=null, batchStatusFilter="", historyDayFilter="all", pendingConfirmAction=null, realtimeRenderTimer=null, realtimeRefreshTimer=null; const realtimeTaskStates=new Map(), realtimeBatches=new Set(), loadedBatchIds=new Set(), batchStates=new Map(); 
+  let loggedIn=false, shops=[], productCategories=[], tasks=[], batches=[], toastTimer, refreshInFlight=false, refreshPending=false, realtimeSource=null, batchesInitialized=false, editingShopId=null, batchStatusFilter="", historyDayFilter="all", pendingConfirmAction=null, realtimeRenderTimer=null, realtimeRefreshTimer=null; const realtimeTaskStates=new Map(), realtimeBatches=new Set(), loadedBatchIds=new Set(), batchStates=new Map(); 
   const esc=value=>String(value??"").replace(/[&<>"']/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[char]));
   const shopeeSites=["菲律宾","马来西亚","印度尼西亚","泰国","越南"];
   const siteSelect=$("shop-site");shopeeSites.forEach(site=>{if(!Array.from(siteSelect.options).some(option=>option.value===site)){siteSelect.add(new Option(site,site))}});
@@ -139,20 +139,6 @@
       const deleted=await cloudRpc("ops_delete_shop",{p_shop_id:shopId});
       return {deleted:Boolean(deleted)};
     }
-    if(p==="/v1/product-categories"&&method==="POST"){
-      const category=await cloudRpc("ops_save_product_category",{p_name:payload.name||"",p_sku_prefix:payload.sku_prefix||"",p_category_id:null});
-      return {category};
-    }
-    if(p.startsWith("/v1/product-categories/")&&method==="POST"){
-      const catId=decodeURIComponent(p.slice("/v1/product-categories/".length));
-      const category=await cloudRpc("ops_save_product_category",{p_name:payload.name||"",p_sku_prefix:payload.sku_prefix||"",p_category_id:catId});
-      return {category};
-    }
-    if(p.startsWith("/v1/product-categories/")&&method==="DELETE"){
-      const catId=decodeURIComponent(p.slice("/v1/product-categories/".length));
-      const deleted=await cloudRpc("ops_delete_product_category",{p_category_id:catId});
-      return {deleted:Boolean(deleted)};
-    }
     throw new Error("云端模式暂不支持该操作："+p);
   }
   async function request(path,options={}){if(IS_CLOUD_MODE)return cloudRequest(path,options);const headers={...(options.headers||{})};if(options.body)headers["Content-Type"]="application/json";const response=await fetch(path,{...options,headers,cache:"no-store"});const data=await response.json().catch(()=>({error:"服务响应格式异常"}));if(!response.ok)throw new Error(data.error||"请求失败（HTTP "+response.status+"）");return data}
@@ -179,33 +165,12 @@
   function batchStateInfo(batch){const queued=Number(batch.queued||0),paused=Number(batch.paused||0),running=Number(batch.running||0),succeeded=Number(batch.succeeded||0),attention=Number(batch.needs_attention||0),cancelled=Number(batch.cancelled||0);if(batch.is_complete){if(attention)return{label:"需处理",cls:"attention"};if(!succeeded&&cancelled)return{label:"已取消",cls:"cancelled"};return{label:"已完成",cls:"complete"}}if(running)return{label:paused?"执行中·部分暂停":"执行中",cls:"running"};if(queued)return{label:paused?"排队中·部分暂停":"排队中",cls:"queued"};if(paused)return{label:"已暂停",cls:"paused"};return{label:"排队中",cls:"queued"}}
   function renderHome(){const recent=batches.slice(0,3);const row=batch=>{const type=taskTypeDisplay(batch.task_type),info=batchStateInfo(batch),done=Number(batch.succeeded||0)+Number(batch.needs_attention||0)+Number(batch.cancelled||0),total=Number(batch.total||0);return '<button class="home-task-row" type="button" data-batch-id="'+esc(batch.batch_id)+'" aria-label="查看 '+esc(type)+' 批次详情"><span class="home-task-state '+info.cls+'"></span><span class="home-task-copy"><strong>'+esc(type)+' · '+esc(String(batch.batch_id||"").slice(0,10))+'</strong><small>'+esc(formatDate(batch.created_at))+' · '+done+' / '+total+' 项已处理</small></span><span class="status '+esc(info.cls)+'">'+esc(info.label)+'</span></button>'};const latest=$("home-recent");if(latest)latest.innerHTML=recent.length?recent.map(row).join(""):'<p class="home-empty">还没有任务，创建一个任务开始处理。</p>';}
   function updateShopSelectAllState(){const button=$("shop-select-all");if(!button)return;const enabled=Array.from(document.querySelectorAll('#shop-list input[name="shop"]:not(:disabled)'));const checkedCount=enabled.filter(input=>input.checked).length;const allSelected=enabled.length>0&&checkedCount===enabled.length;button.disabled=!enabled.length;button.setAttribute("aria-pressed",String(allSelected));button.textContent=!enabled.length?"全选":allSelected?"取消全选（"+checkedCount+"/"+enabled.length+"）":checkedCount?"全选（已选 "+checkedCount+"/"+enabled.length+"）":"全选（"+enabled.length+"）"}
-  function renderShops(){const box=$("shop-list"),selected=new Set(Array.from(box.querySelectorAll('input[name="shop"]:checked'),input=>input.value)),taskType=$("task-type").value,bidding=taskType==="shopee_bid_adjustment",draftPublish=taskType==="draft_box_publish",discountCheck=taskType==="shop_discount_check",erpLoss=taskType==="erp_loss_order",infringeCheck=taskType==="infringement_check",unlistedAssign=taskType==="unlisted_product_assignment";if(!shops.length){box.innerHTML='<div class="shop-empty">暂无已配置店铺，请到“店铺配置”添加。</div>';updateShopSelectAllState();return}box.innerHTML=shops.map(shop=>{const missingZhanfu=!String(shop.zhanfu_name||"").trim(),missingPrefix=!String(shop.sku_prefix||"").trim(),missingErp=!String(shop.erp_name||"").trim(),shopCats=Array.isArray(shop.product_categories)?shop.product_categories.filter(Boolean):[],missingCats=!shopCats.length,disabled=((bidding||infringeCheck||unlistedAssign)&&missingZhanfu)||(draftPublish&&missingPrefix)||(erpLoss&&missingErp)||(unlistedAssign&&missingCats),stateText=draftPublish?(missingPrefix?"待配置 SKU 前缀":"前缀 "+String(shop.sku_prefix||"").trim()):discountCheck?((shop.site||"菲律宾")==="越南"?"默认 34% OFF":"默认 53% OFF"):erpLoss?(missingErp?"待配置 ERP 店铺名":"ERP "+String(shop.erp_name||"").trim()):unlistedAssign?(missingZhanfu?"待配置战斧店铺名":missingCats?"待配置产品类":shopCats.join("、")):(missingZhanfu?"待配置战斧店铺名":"已配置");return '<label class="shop-chip shop-select-row'+(disabled?' shop-chip-unmapped':'')+'"><input type="checkbox" name="shop" value="'+esc(shop.id)+'"'+(selected.has(String(shop.id))&&!disabled?' checked':'')+(disabled?' disabled':'')+'><span class="shop-select-name">'+esc(shop.name)+'</span><span class="shop-select-site">'+esc(shop.site||"菲律宾")+'</span><span class="shop-select-state">'+esc(stateText)+'</span></label>'}).join("");updateShopSelectAllState();renderShopConfig();renderProductCategories()}
+  function renderShops(){const box=$("shop-list"),selected=new Set(Array.from(box.querySelectorAll('input[name="shop"]:checked'),input=>input.value)),taskType=$("task-type").value,bidding=taskType==="shopee_bid_adjustment",draftPublish=taskType==="draft_box_publish",discountCheck=taskType==="shop_discount_check",erpLoss=taskType==="erp_loss_order",infringeCheck=taskType==="infringement_check",unlistedAssign=taskType==="unlisted_product_assignment";if(!shops.length){box.innerHTML='<div class="shop-empty">暂无已配置店铺，请到“店铺配置”添加。</div>';updateShopSelectAllState();return}box.innerHTML=shops.map(shop=>{const missingZhanfu=!String(shop.zhanfu_name||"").trim(),missingPrefix=!String(shop.sku_prefix||"").trim(),missingErp=!String(shop.erp_name||"").trim(),shopCats=Array.isArray(shop.product_categories)?shop.product_categories.filter(Boolean):[],missingCats=!shopCats.length,disabled=((bidding||infringeCheck||unlistedAssign)&&missingZhanfu)||(draftPublish&&missingPrefix)||(erpLoss&&missingErp)||(unlistedAssign&&missingCats),stateText=draftPublish?(missingPrefix?"待配置 SKU 前缀":"前缀 "+String(shop.sku_prefix||"").trim()):discountCheck?((shop.site||"菲律宾")==="越南"?"默认 34% OFF":"默认 53% OFF"):erpLoss?(missingErp?"待配置 ERP 店铺名":"ERP "+String(shop.erp_name||"").trim()):unlistedAssign?(missingZhanfu?"待配置战斧店铺名":missingCats?"待配置产品类":shopCats.join("、")):(missingZhanfu?"待配置战斧店铺名":"已配置");return '<label class="shop-chip shop-select-row'+(disabled?' shop-chip-unmapped':'')+'"><input type="checkbox" name="shop" value="'+esc(shop.id)+'"'+(selected.has(String(shop.id))&&!disabled?' checked':'')+(disabled?' disabled':'')+'><span class="shop-select-name">'+esc(shop.name)+'</span><span class="shop-select-site">'+esc(shop.site||"菲律宾")+'</span><span class="shop-select-state">'+esc(stateText)+'</span></label>'}).join("");updateShopSelectAllState();renderShopConfig()}
   function renderShopCategoryPicker(selectedList){
     const box=$("shop-cat-picker");if(!box)return;
     const chosen=new Set((selectedList||[]).map(x=>String(x||"").trim()).filter(Boolean));
-    if(!productCategories.length){box.innerHTML='<span class="shop-cat-empty">暂无产品类，请先在下方“产品类与 SKU 前缀配置”中添加。</span>';return}
+    if(!productCategories.length){box.innerHTML='<span class="shop-cat-empty">暂无产品类，请联系管理员在账号管理面板维护。</span>';return}
     box.innerHTML=productCategories.map(cat=>'<label class="shop-cat-option"><input type="checkbox" name="shop-cat" value="'+esc(cat.name)+'"'+(chosen.has(cat.name)?' checked':'')+'><span>'+esc(cat.name)+'</span><code>'+esc(cat.sku_prefix)+'</code></label>').join("");
-  }
-  function renderProductCategories(){
-    const box=$("product-category-list");if(!box)return;
-    if(!productCategories.length){box.innerHTML='<div class="shop-empty">还没有产品类配置，点击右上角「添加产品类」新增。</div>';return}
-    box.innerHTML='<div class="cat-config-grid">'+productCategories.map(cat=>'<div class="cat-config-card"><div class="cat-config-main"><strong>'+esc(cat.name)+'</strong><code class="cat-prefix-pill">'+esc(cat.sku_prefix)+'</code></div><div class="shop-config-actions"><button type="button" data-edit-cat="'+esc(cat.id)+'">编辑</button><button type="button" class="danger-button" data-delete-cat="'+esc(cat.id)+'">删除</button></div></div>').join("")+'</div>';
-  }
-  function openCategoryEditor(cat){
-    editingCategoryId=cat?String(cat.id):null;
-    $("cat-name").value=cat?.name||"";
-    $("cat-prefix").value=cat?.sku_prefix||"";
-    $("cat-editor-title").textContent=editingCategoryId?"修改产品类映射":"添加产品类映射";
-    $("cat-save").textContent=editingCategoryId?"保存修改":"保存";
-    $("cat-editor-row").hidden=false;
-    $("cat-name").focus();
-  }
-  function closeCategoryEditor(){
-    $("cat-editor-row").hidden=true;
-    $("cat-name").value="";
-    $("cat-prefix").value="";
-    editingCategoryId=null;
-    $("cat-save").textContent="保存";
   }
   function renderShopConfig(){const box=$("shop-config-list");if(!box)return;if(!shops.length){box.innerHTML='<div class="shop-empty">还没有店铺配置。</div>';return}box.innerHTML='<div class="shop-config-table"><div class="shop-config-row shop-config-header"><span>店铺名称</span><span>站点</span><span>SKU 前缀</span><span>战斧店铺名</span><span>ERP 店铺名</span><span>产品类</span><span>操作</span></div>'+shops.map(shop=>{const cats=Array.isArray(shop.product_categories)?shop.product_categories.filter(Boolean):[];const catHtml=cats.length?cats.map(c=>'<span class="shop-cat-badge">'+esc(c)+'</span>').join(""):'<span style="color:#8b9bb0">未配置</span>';return '<div class="shop-config-row"><strong>'+esc(shop.name)+'</strong><span>'+esc(shop.site||"菲律宾")+'</span><span>'+esc(shop.sku_prefix||"未配置")+'</span><span>'+esc(shop.zhanfu_name||"未配置")+'</span><span>'+esc(shop.erp_name||"—")+'</span><span class="shop-cat-cell">'+catHtml+'</span><span class="shop-config-actions"><button type="button" data-edit-shop="'+esc(shop.id)+'">编辑</button><button type="button" class="danger-button" data-delete-shop="'+esc(shop.id)+'">删除</button></span></div>'}).join("")+'</div>'}
   function openShopEditor(shop){editingShopId=shop?String(shop.id):null;$("shop-name").value=shop?.name||"";$("shop-zhanfu-name").value=shop?.zhanfu_name||"";$("shop-site").value=shop?.site||"菲律宾";$("shop-sku-prefix").value=shop?.sku_prefix||"";$("shop-erp-name").value=shop?.erp_name||"";renderShopCategoryPicker(shop?.product_categories||[]);let title=$("shop-editor-title");if(!title){title=document.createElement("div");title.id="shop-editor-title";title.style.cssText="grid-column:1/-1;color:#385274;font-size:14px;font-weight:700";$("add-shop-row").prepend(title)}title.textContent=editingShopId?"修改店铺配置":"添加店铺配置";$("shop-save").textContent=editingShopId?"保存修改":"保存";$("add-shop-row").hidden=false;$("shop-name").focus()}
@@ -1086,28 +1051,6 @@
       btn.disabled=false;btn.textContent="确认批量导入";
     }
   });$("delete-shop-close").addEventListener("click",()=>$("delete-shop-dialog").close());$("delete-shop-cancel").addEventListener("click",()=>$("delete-shop-dialog").close());$("delete-shop-dialog").addEventListener("close",()=>{deletingShop=null;deleteInFlight=false;deleteShopDialog.dataset.shopId=""});const deleteShopDialog=$("delete-shop-dialog");deleteShopDialog.addEventListener("click",async event=>{if(!event.target.closest("#delete-shop-confirm"))return;const shop=deletingShop||shops.find(item=>String(item.id)===deleteShopDialog.dataset.shopId);const button=$("delete-shop-confirm"),errorNode=$("delete-shop-error");if(!shop){errorNode.textContent="店铺信息已失效，请关闭后重新操作。";return}if(deleteInFlight)return;deletingShop=shop;deleteInFlight=true;button.disabled=true;button.textContent="正在删除…";errorNode.textContent="正在提交删除请求…";try{await request("/v1/shops/"+encodeURIComponent(shop.id),{method:"DELETE"});deleteShopDialog.close();await refresh();showToast("店铺及其历史任务已删除")}catch(error){if(deleteShopDialog.open){errorNode.textContent=error.message;button.disabled=false;button.textContent="删除店铺";deleteInFlight=false}else showToast(error.message)}});$("shop-config-list").addEventListener("click",async event=>{const edit=event.target.closest("[data-edit-shop]"),remove=event.target.closest("[data-delete-shop]");if(edit){const shop=shops.find(item=>String(item.id)===edit.dataset.editShop);if(shop)openShopEditor(shop);return}if(remove){const shop=shops.find(item=>String(item.id)===remove.dataset.deleteShop);if(shop)openShopDeleteDialog(shop)}});$("shop-save").addEventListener("click",async()=>{const name=$("shop-name").value.trim(),zhanfu_name=$("shop-zhanfu-name").value.trim(),sku_prefix=$("shop-sku-prefix").value.trim(),product_categories=Array.from(document.querySelectorAll('#shop-cat-picker input[name="shop-cat"]:checked')).map(n=>n.value),isEditing=Boolean(editingShopId);if(!name)return showToast("请填写店小秘店铺名称");const path=isEditing?"/v1/shops/"+encodeURIComponent(editingShopId):"/v1/shops";try{await request(path,{method:"POST",body:JSON.stringify({name,zhanfu_name,site:$("shop-site").value,erp_name:$("shop-erp-name").value.trim(),sku_prefix,product_categories})});closeShopEditor();await refresh();showToast(isEditing?"店铺配置已更新":"店铺映射已保存")}catch(error){showToast(error.message)}});
-  $("cat-add-open")?.addEventListener("click",()=>openCategoryEditor(null));
-  $("cat-cancel")?.addEventListener("click",closeCategoryEditor);
-  $("cat-save")?.addEventListener("click",async()=>{
-    const name=$("cat-name").value.trim(), sku_prefix=$("cat-prefix").value.trim().toUpperCase(), isEditing=Boolean(editingCategoryId);
-    if(!name)return showToast("请填写产品类名称");
-    if(!sku_prefix)return showToast("请填写对应的 SKU 前缀");
-    const path=isEditing?"/v1/product-categories/"+encodeURIComponent(editingCategoryId):"/v1/product-categories";
-    try{await request(path,{method:"POST",body:JSON.stringify({name,sku_prefix})});closeCategoryEditor();await refresh();showToast(isEditing?"产品类配置已更新":"产品类已添加")}catch(error){showToast(error.message)}
-  });
-  $("product-category-list")?.addEventListener("click",async event=>{
-    const edit=event.target.closest("[data-edit-cat]"), remove=event.target.closest("[data-delete-cat]");
-    if(edit){const cat=productCategories.find(item=>String(item.id)===edit.dataset.editCat);if(cat)openCategoryEditor(cat);return}
-    if(remove){
-      const cat=productCategories.find(item=>String(item.id)===remove.dataset.deleteCat);
-      if(!cat)return;
-      openConfirmActionDialog("删除产品类映射","确定删除产品类「"+cat.name+"（"+cat.sku_prefix+"）」吗？已关联该产品类的店铺也会同步移除此项。","确定删除",async()=>{
-        await request("/v1/product-categories/"+encodeURIComponent(cat.id),{method:"DELETE"});
-        await refresh();
-        showToast("已删除产品类「"+cat.name+"」");
-      });
-    }
-  });
   document.querySelectorAll("[data-view-link]").forEach(link=>link.addEventListener("click",()=>{const view=link.dataset.viewLink;document.body.dataset.view=view;$("shop-config").hidden=view!=="shops";document.querySelectorAll("[data-view-link]").forEach(item=>item.classList.toggle("active",item.dataset.viewLink===view));const title=document.querySelector(".topbar h1");if(title)title.textContent=view==="shops"?"管理运营店铺配置":view==="history"?"任务执行记录":"把重复操作，交给执行端";if(view==="shops")renderShopConfig()}));  $("batch-form").addEventListener("submit",async event=>{
     event.preventDefault();
     if(!$("task-type").value)return showToast("请先选择运营计划");if($("task-type").value==="shopee_bid_adjustment"){await submitBidTask();return}if($("task-type").value==="draft_box_publish"){await submitDraftPublishTask();return}if($("task-type").value==="shop_discount_check"){await submitDiscountCheckTask();return}if($("task-type").value==="erp_loss_order"){await submitErpLossTask();return}if($("task-type").value==="infringement_check"){await submitInfringementCheckTask();return}if($("task-type").value==="unlisted_product_assignment"){await submitUnlistedAssignmentTask();return}
