@@ -144,7 +144,7 @@
   async function request(path,options={}){if(IS_CLOUD_MODE)return cloudRequest(path,options);const headers={...(options.headers||{})};if(options.body)headers["Content-Type"]="application/json";const response=await fetch(path,{...options,headers,cache:"no-store"});const data=await response.json().catch(()=>({error:"服务响应格式异常"}));if(!response.ok)throw new Error(data.error||"请求失败（HTTP "+response.status+"）");return data}
   function showToast(message){const node=$("toast");node.textContent=message;node.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>node.classList.remove("show"),3500)}
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261224-unlisted";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261224-unlisted-tabs";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -246,28 +246,79 @@
       const failRe=/SKU:\s*([^\s|]+)\s*\|\s*库存:\s*([^|\n]+?)\s*\|\s*原因:\s*([^\n]+)/g;
       let m;
       while((m=failRe.exec(msg))!==null)failedRows.push({sku:m[1].trim(),stock:m[2].trim(),reason:m[3].trim()});
+      const parseBucket=label=>{
+        const re=new RegExp("\\["+label+"\\]\\s*([^\\n]+)");
+        const bm=msg.match(re);
+        if(!bm)return {items:[],truncated:0};
+        let raw=bm[1].trim(), truncated=0;
+        const tm=raw.match(/\s*\.\.\.\+(\d+)\s*$/);
+        if(tm){truncated=Number(tm[1])||0;raw=raw.slice(0,tm.index).trim()}
+        const items=[];
+        raw.split(",").forEach(part=>{
+          const seg=part.trim();if(!seg)return;
+          const idx=seg.lastIndexOf(":");
+          if(idx>0)items.push({sku:seg.slice(0,idx).trim(),stock:seg.slice(idx+1).trim()});
+          else items.push({sku:seg,stock:"—"});
+        });
+        return {items,truncated};
+      };
+      const assignedB=parseBucket("分配成功"), draftB=parseBucket("采集箱已有"), onlineB=parseBucket("在线已有");
+      const hasDetailIndex=/\[分类明细\]/.test(msg);
+      const sortByStock=(a,b)=>(Number(b.stock)||0)-(Number(a.stock)||0)||String(a.sku).localeCompare(String(b.sku));
       if(eligible||toAssign){
         out.structured=true;
-        if(eligible)out.kpis.push({label:"达标非侵权",value:eligible[1],tone:"info"});
-        if(exOnline||exDraft)out.kpis.push({label:"已有跳过(在线+采集箱)",value:(Number(exOnline?exOnline[1]:0)+Number(exDraft?exDraft[1]:0)),tone:""});
-        if(toAssign)out.kpis.push({label:"待分配未上架",value:toAssign[1],tone:"info"});
-        if(okAssign)out.kpis.push({label:"分配成功",value:okAssign[1],tone:"ok"});
-        if(failAssign||failedRows.length)out.kpis.push({label:"无链接/未分配",value:failAssign?failAssign[1]:failedRows.length,tone:"err"});
+        const onlineCount=Number(exOnline?exOnline[1]:0), draftCount=Number(exDraft?exDraft[1]:0), skippedTotal=onlineCount+draftCount;
+        const toAssignCount=Number(toAssign?toAssign[1]:0), okCount=Number(okAssign?okAssign[1]:0), failCount=Number(failAssign?failAssign[1]:failedRows.length);
+        const eligibleCount=Number(eligible?eligible[1]:(skippedTotal+toAssignCount));
+
+        const assignedList=assignedB.items.map(x=>({sku:x.sku,stock:x.stock,label:"已分配到采集箱",tone:"ok"}));
+        const failedList=failedRows.map(x=>({sku:x.sku,stock:x.stock,label:x.reason||"SKU没有在线链接",tone:"err"}));
+        const draftList=draftB.items.map(x=>({sku:x.sku,stock:x.stock,label:"采集箱已有",tone:"info"}));
+        const onlineList=onlineB.items.map(x=>({sku:x.sku,stock:x.stock,label:"在线已有",tone:""}));
+        const unlistedList=[...assignedList,...failedList].sort(sortByStock);
+        const skippedList=[...draftList,...onlineList].sort(sortByStock);
+        const eligibleList=[...assignedList,...failedList,...draftList,...onlineList].sort(sortByStock);
+        const legacyHint="该条历史记录由旧版执行端生成，未保存该分类明细；新执行的任务可点击任意卡片切换查看全部 5 类清单。";
+
+        const makeTab=(key,title,list,expectedCount,emptyOkText,truncCount)=>{
+          const note=truncCount>0?("（已展示库存最高的 "+list.length+" 条，另有 "+truncCount+" 条因单条上限省略）"):"";
+          if(!list.length){
+            return {
+              key,
+              callout:expectedCount>0&&!hasDetailIndex?{tone:"warn",text:legacyHint}:{tone:"ok",text:emptyOkText},
+            };
+          }
+          return {
+            key,
+            table:{
+              title:title+"（共 "+expectedCount+" 个"+(list.length<expectedCount?"，当前显示 "+list.length+" 个":"")+"）"+note,
+              copyLabel:"一键复制当前列表 SKU",
+              copyText:list.map(x=>x.sku).join("\n"),
+              headers:["#","SKU（点按复制）","可用库存","状态 / 原因"],
+              rows:list.map((x,i)=>[String(i+1),{code:x.sku},x.stock,{pill:x.label,tone:x.tone}]),
+            },
+          };
+        };
+
+        out.kpis.push({label:"达标非侵权",value:eligibleCount,tone:"info",tabKey:"eligible"});
+        out.kpis.push({label:"已有跳过(在线+采集箱)",value:skippedTotal,tone:"",tabKey:"skipped"});
+        out.kpis.push({label:"待分配未上架",value:toAssignCount,tone:"info",tabKey:"unlisted"});
+        out.kpis.push({label:"分配成功",value:okCount,tone:"ok",tabKey:"assigned"});
+        out.kpis.push({label:"无链接/未分配",value:failCount,tone:failCount>0?"err":"",tabKey:"failed"});
+
+        out.tabs={
+          eligible:makeTab("eligible","达标非侵权 SKU 明细",eligibleList,eligibleCount,"没有符合产品类与库存条件的非侵权 SKU。",assignedB.truncated+draftB.truncated+onlineB.truncated),
+          skipped:makeTab("skipped","已有跳过 SKU 明细（在线 "+onlineCount+" + 采集箱 "+draftCount+"）",skippedList,skippedTotal,"该店铺在线与采集箱中均无匹配的达标 SKU。",draftB.truncated+onlineB.truncated),
+          unlisted:makeTab("unlisted","待分配未上架 SKU 明细",unlistedList,toAssignCount,"该店铺对应产品类的达标非侵权 SKU 已全部覆盖，无需补全分配。",assignedB.truncated),
+          assigned:makeTab("assigned","成功分配到采集箱的 SKU 明细",assignedList,okCount,toAssignCount===0?"无需补全分配，本次未分配新 SKU。":"本次暂无成功分配的 SKU。",assignedB.truncated),
+          failed:makeTab("failed","未能分配链接的 SKU 明细",failedList,failCount,"本次待分配的未上架 SKU 均已成功分配，无失败项。",0),
+        };
+        out.defaultTab=failCount>0?"failed":(okCount>0?"assigned":"eligible");
+
         if(toAssign)out.pills.push({text:"待分配 "+toAssign[1],tone:"info"});
         if(okAssign)out.pills.push({text:"成功 "+okAssign[1],tone:"ok"});
-        if(failAssign||failedRows.length)out.pills.push({text:"无链接 "+(failAssign?failAssign[1]:failedRows.length),tone:"err"});
-        else if(toAssign&&Number(toAssign[1])===0)out.pills.push({text:"全部已覆盖",tone:"ok"});
-        if(failedRows.length){
-          out.table={
-            title:"未能分配链接的 SKU 明细（共 "+failedRows.length+" 个）",
-            copyLabel:"一键复制全部未分配 SKU",
-            copyText:failedRows.map(x=>x.sku).join("\n"),
-            headers:["#","SKU（点按复制）","可用库存","原因"],
-            rows:failedRows.map((x,i)=>[String(i+1),{code:x.sku},x.stock,{pill:x.reason,tone:"err"}]),
-          };
-        }else{
-          out.callout={tone:"ok",text:toAssign&&Number(toAssign[1])===0?"该店铺对应产品类的所有非侵权有库存 SKU 均已上架或在采集箱中，无需补全分配。":"本次筛选出的未上架 SKU 已全部成功分配到店铺采集箱。"};
-        }
+        if(failCount>0)out.pills.push({text:"无链接 "+failCount,tone:"err"});
+        else if(toAssign&&toAssignCount===0)out.pills.push({text:"全部已覆盖",tone:"ok"});
         return out;
       }
     }
@@ -380,28 +431,51 @@
     const summary=msg.length>72?msg.slice(0,72)+"…":msg;
     return '<div class="result-inline-text">'+esc(summary||"暂无说明")+'</div><span class="result-more-link">查看详情</span>';
   }
-  function renderRichResultBody(task){
+  function renderResultTableSection(t,filterText=""){
+    const q=String(filterText||"").trim().toUpperCase();
+    const visibleRows=q?t.rows.filter(r=>r.some(cell=>{
+      const v=cell&&typeof cell==="object"?(cell.code||cell.pill||""):String(cell??"");
+      return String(v).toUpperCase().includes(q);
+    })):t.rows;
+    const headHtml='<tr>'+t.headers.map(h=>'<th>'+esc(h)+'</th>').join("")+'</tr>';
+    const bodyHtml=visibleRows.length?visibleRows.map(r=>'<tr>'+r.map(cell=>{
+      if(cell&&typeof cell==="object"&&cell.code)return '<td><button class="result-code-btn" type="button" data-copy-text="'+esc(cell.code)+'" title="点击复制">'+esc(cell.code)+'</button></td>';
+      if(cell&&typeof cell==="object"&&cell.pill)return '<td><span class="result-inline-pill '+(cell.tone||"")+'">'+esc(cell.pill)+'</span></td>';
+      return '<td>'+esc(String(cell??""))+'</td>';
+    }).join("")+'</tr>').join(""):'<tr><td colspan="'+t.headers.length+'" class="result-empty-row">没有匹配“'+esc(filterText)+'”的 SKU</td></tr>';
+    const copyCodes=visibleRows.map(r=>{const c=r.find(cell=>cell&&typeof cell==="object"&&cell.code);return c?c.code:""}).filter(Boolean);
+    const effectiveCopy=q?copyCodes.join("\n"):(t.copyText||"");
+    const searchHtml=t.rows.length>10?'<input class="result-filter-input" type="search" data-result-filter value="'+esc(filterText)+'" placeholder="筛选 SKU…">':"";
+    return '<section class="result-section"><div class="result-section-head"><h3>'+esc(t.title)+(q?'（筛选命中 '+visibleRows.length+' 条）':'')+'</h3><div class="result-section-tools">'+searchHtml+(effectiveCopy?'<button class="result-mini-btn" type="button" data-copy-text="'+esc(effectiveCopy)+'">'+esc(q?"复制筛选结果 SKU":(t.copyLabel||"一键复制"))+'</button>':'')+'</div></div><div class="result-table-wrap"><table class="result-table"><thead>'+headHtml+'</thead><tbody>'+bodyHtml+'</tbody></table></div></section>';
+  }
+  function renderRichResultBody(task,activeTabKey="",filterText=""){
     const parsed=parseTaskResult(task), parts=[];
+    const selectedTab=parsed.tabs?(parsed.tabs[activeTabKey]?activeTabKey:(parsed.defaultTab||Object.keys(parsed.tabs)[0])):"";
     if(parsed.kpis.length){
-      parts.push('<div class="result-kpi-grid">'+parsed.kpis.map(k=>'<div class="result-kpi-card '+(k.tone||"")+'"><span>'+esc(k.label)+'</span><strong>'+esc(String(k.value))+'</strong></div>').join("")+'</div>');
+      parts.push('<div class="result-kpi-grid">'+parsed.kpis.map(k=>{
+        if(k.tabKey&&parsed.tabs){
+          const active=k.tabKey===selectedTab;
+          return '<button type="button" class="result-kpi-card result-kpi-tab '+(k.tone||"")+(active?" is-active":"")+'" data-result-tab="'+esc(k.tabKey)+'" aria-pressed="'+(active?"true":"false")+'"><span>'+esc(k.label)+'</span><strong>'+esc(String(k.value))+'</strong><em class="result-kpi-hint">'+(active?"当前查看":"点击查看")+'</em></button>';
+        }
+        return '<div class="result-kpi-card '+(k.tone||"")+'"><span>'+esc(k.label)+'</span><strong>'+esc(String(k.value))+'</strong></div>';
+      }).join("")+'</div>');
     }
-    if(parsed.callout){
-      parts.push('<div class="result-callout '+(parsed.callout.tone||"")+'">'+esc(parsed.callout.text)+'</div>');
-    }
-    if(parsed.table){
-      const t=parsed.table;
-      const headHtml='<tr>'+t.headers.map(h=>'<th>'+esc(h)+'</th>').join("")+'</tr>';
-      const bodyHtml=t.rows.map(r=>'<tr>'+r.map(cell=>{
-        if(cell&&typeof cell==="object"&&cell.code)return '<td><button class="result-code-btn" type="button" data-copy-text="'+esc(cell.code)+'" title="点击复制">'+esc(cell.code)+'</button></td>';
-        if(cell&&typeof cell==="object"&&cell.pill)return '<td><span class="result-inline-pill '+(cell.tone||"")+'">'+esc(cell.pill)+'</span></td>';
-        return '<td>'+esc(String(cell??""))+'</td>';
-      }).join("")+'</tr>').join("");
-      parts.push('<section class="result-section"><div class="result-section-head"><h3>'+esc(t.title)+'</h3>'+(t.copyText?'<button class="result-mini-btn" type="button" data-copy-text="'+esc(t.copyText)+'">'+esc(t.copyLabel||"一键复制")+'</button>':'')+'</div><div class="result-table-wrap"><table class="result-table"><thead>'+headHtml+'</thead><tbody>'+bodyHtml+'</tbody></table></div></section>');
+    if(parsed.tabs&&selectedTab&&parsed.tabs[selectedTab]){
+      const pane=parsed.tabs[selectedTab];
+      if(pane.callout)parts.push('<div class="result-callout '+(pane.callout.tone||"")+'">'+esc(pane.callout.text)+'</div>');
+      if(pane.table)parts.push(renderResultTableSection(pane.table,filterText));
+    }else{
+      if(parsed.callout){
+        parts.push('<div class="result-callout '+(parsed.callout.tone||"")+'">'+esc(parsed.callout.text)+'</div>');
+      }
+      if(parsed.table){
+        parts.push(renderResultTableSection(parsed.table,filterText));
+      }
     }
     if(parsed.checklist.length){
       parts.push('<section class="result-section"><div class="result-section-head"><h3>执行要点明细</h3></div><ul class="result-checklist">'+parsed.checklist.map(item=>'<li><span class="result-check-dot '+(item.tone||"ok")+'">'+(item.tone==="err"?"!":item.tone==="warn"?"·":"✓")+'</span><span>'+esc(item.text)+'</span></li>').join("")+'</ul></section>');
     }
-    return {html:parts.join(""),structured:parsed.structured};
+    return {html:parts.join(""),structured:parsed.structured,activeTab:selectedTab};
   }
   function formatClock(value,withSec=false){
     if(!value)return "—";
@@ -488,6 +562,8 @@
     $("result-detail-rich").innerHTML=rich.html;
     $("result-detail-content").textContent=message;
     const rawBox=$("result-raw-details");if(rawBox){rawBox.open=false;rawBox.hidden=!rich.structured&&message.length<120}
+    dialog.dataset.taskId=String(task.id);
+    dialog.dataset.activeTab=rich.activeTab||"";
     dialog.dataset.message=message;dialog.showModal();
   }
   function renderBatchControlButtons(batch, prefix=""){
@@ -1116,13 +1192,36 @@
   $("result-detail-close").addEventListener("click",()=> $("result-detail-dialog").close());
   $("result-detail-done").addEventListener("click",()=> $("result-detail-dialog").close());
   $("result-detail-dialog").addEventListener("click",async event=>{
-    if(event.target===$("result-detail-dialog")){$("result-detail-dialog").close();return}
+    const dialog=$("result-detail-dialog");
+    if(event.target===dialog){dialog.close();return}
+    const tabBtn=event.target.closest("[data-result-tab]");
+    if(tabBtn){
+      const task=tasks.find(item=>String(item.id)===String(dialog.dataset.taskId||""));
+      if(task){
+        const nextTab=tabBtn.dataset.resultTab||"";
+        const rich=renderRichResultBody(task,nextTab,"");
+        $("result-detail-rich").innerHTML=rich.html;
+        dialog.dataset.activeTab=rich.activeTab||nextTab;
+      }
+      return;
+    }
     const copyBtn=event.target.closest("[data-copy-text]");
     if(copyBtn){
       const text=copyBtn.dataset.copyText||"";
       try{await navigator.clipboard.writeText(text);showToast(text.includes("\n")?"已复制全部 "+text.split("\n").length+" 条编号":"已复制："+text)}
       catch{showToast("复制失败，请手动复制")}
     }
+  });
+  $("result-detail-dialog").addEventListener("input",event=>{
+    const filterInput=event.target.closest("[data-result-filter]");
+    if(!filterInput)return;
+    const dialog=$("result-detail-dialog"), task=tasks.find(item=>String(item.id)===String(dialog.dataset.taskId||""));
+    if(!task)return;
+    const q=filterInput.value, pos=filterInput.selectionStart;
+    const rich=renderRichResultBody(task,dialog.dataset.activeTab||"",q);
+    $("result-detail-rich").innerHTML=rich.html;
+    const nextInput=$("result-detail-rich").querySelector("[data-result-filter]");
+    if(nextInput){nextInput.focus();if(pos!=null)nextInput.setSelectionRange(pos,pos)}
   });
   $("result-detail-copy").addEventListener("click",async()=>{try{await navigator.clipboard.writeText($("result-detail-dialog").dataset.message||"");showToast("结果说明已复制")}catch{showToast("复制失败，请手动选择详情文本")}});
 })();
