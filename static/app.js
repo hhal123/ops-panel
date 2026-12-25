@@ -1045,6 +1045,7 @@
   $("pet-form")?.addEventListener("submit",async event=>{event.preventDefault();const button=$("pet-save");button.disabled=true;try{await request("/v1/pet/settings",{method:"POST",body:JSON.stringify(collectPetSettings())});$("pet-dialog").close();showToast("小橘猫提醒设置已保存 🐱")}catch(error){showToast("保存失败："+error.message)}finally{button.disabled=false}});
   window.__opsPetNavigate=function(action){
     if(!action||typeof action!=="object")return;
+    if(action.view==="apply_update"){applyDesktopUpdate();return}
     if(action.view==="pet_settings"){openPetSettings();return}
     if(action.view==="create"){
       document.querySelector('.workbench-nav [data-view-link="create"]')?.click();
@@ -1056,15 +1057,77 @@
       if(action.batchId){setTimeout(()=>openBatchDetails(action.batchId),120)}
     }
   };
+  let latestUpdateInfo=null, dismissedUpdateVersion="", updateApplying=false, updateCheckTimer=null;
+  function renderDesktopUpdateBanner(info){
+    const banner=$("app-update-banner"), title=$("app-update-title"), desc=$("app-update-desc"), applyBtn=$("app-update-apply"), verBtn=$("app-version-btn");
+    if(!banner)return;
+    if(verBtn&&info&&info.current_version&&info.current_version!=="0.0.0"){
+      verBtn.hidden=false;
+      verBtn.textContent=info.update_available?("v"+info.current_version+" · 有新版 v"+info.latest_version):("当前版本 v"+info.current_version+" · 检查更新");
+    }
+    if(!info||!info.update_available||dismissedUpdateVersion===info.latest_version){
+      banner.hidden=true;
+      return;
+    }
+    title.textContent=info.can_auto_update?("发现运营端新版本 v"+info.latest_version+(info.size_label?"（仅 "+info.size_label+"）":"")):("发现底层大版本更新 v"+info.latest_version);
+    const notesText=info.notes?("更新内容："+info.notes+"。"):"";
+    desc.textContent=info.can_auto_update?(notesText+"点击右侧按钮即可自动下载替换并重启，登录状态会自动保留。"):(notesText+"本次包含底层运行组件升级，请联系管理员获取完整文件夹覆盖更新。");
+    applyBtn.hidden=!info.can_auto_update;
+    applyBtn.disabled=updateApplying;
+    applyBtn.textContent=updateApplying?"正在下载更新并准备重启…":"立即更新并重启";
+    banner.hidden=false;
+  }
+  async function checkDesktopUpdate(manual=false){
+    if(IS_CLOUD_MODE||!loggedIn)return;
+    try{
+      const data=await request("/v1/app/update-status"+(manual?"?refresh=1":""));
+      latestUpdateInfo=data;
+      if(manual)dismissedUpdateVersion="";
+      renderDesktopUpdateBanner(data);
+      if(manual){
+        if(data.error)showToast("检查更新失败："+data.error);
+        else if(data.update_available)showToast("发现新版本 v"+data.latest_version+"，点击顶部横幅即可一键更新");
+        else showToast("当前已是最新版本"+(data.current_version&&data.current_version!=="0.0.0"?"（v"+data.current_version+"）":""));
+      }
+    }catch(error){
+      if(manual)showToast("检查更新失败："+error.message);
+    }
+  }
+  async function applyDesktopUpdate(){
+    if(IS_CLOUD_MODE||updateApplying)return;
+    updateApplying=true;
+    const applyBtn=$("app-update-apply");
+    if(applyBtn){applyBtn.disabled=true;applyBtn.textContent="正在下载并校验更新包…"}
+    if($("app-update-banner"))$("app-update-banner").hidden=false;
+    showToast("正在下载并校验更新包，请稍候…");
+    try{
+      const res=await request("/v1/app/update-apply",{method:"POST",body:"{}"});
+      if(applyBtn)applyBtn.textContent="下载完成，正在重启更新…";
+      showToast("更新包已就绪（v"+(res.version||"")+"），面板即将自动重启完成更新…");
+    }catch(error){
+      updateApplying=false;
+      if(applyBtn){applyBtn.disabled=false;applyBtn.textContent="立即更新并重启"}
+      showToast("自动更新失败："+error.message);
+    }
+  }
+  window.__opsCheckUpdate=function(manual){checkDesktopUpdate(Boolean(manual))};
+  $("app-update-apply")?.addEventListener("click",applyDesktopUpdate);
+  $("app-update-dismiss")?.addEventListener("click",()=>{if(latestUpdateInfo?.latest_version)dismissedUpdateVersion=latestUpdateInfo.latest_version;if($("app-update-banner"))$("app-update-banner").hidden=true});
+  $("app-version-btn")?.addEventListener("click",()=>checkDesktopUpdate(true));
+  function scheduleDesktopUpdateChecks(){
+    if(IS_CLOUD_MODE)return;
+    setTimeout(()=>checkDesktopUpdate(false),3500);
+    if(!updateCheckTimer)updateCheckTimer=setInterval(()=>checkDesktopUpdate(false),30*60*1000);
+  }
   async function loadStartupStatus(){const button=$("startup-toggle");if(!button)return;try{const data=await request("/v1/app/startup");if(!data.supported){button.hidden=true;return}const enabled=Boolean(data.enabled);button.hidden=false;button.setAttribute("aria-pressed",String(enabled));button.textContent=enabled?"开机自启：已开启":"开机自启：未开启"}catch{}}
   $("startup-toggle")?.addEventListener("click",async()=>{const button=$("startup-toggle");if(!button)return;const next=button.getAttribute("aria-pressed")!=="true";button.disabled=true;try{const data=await request("/v1/app/startup",{method:"POST",body:JSON.stringify({enabled:next})});const enabled=Boolean(data.enabled);button.setAttribute("aria-pressed",String(enabled));button.textContent=enabled?"开机自启：已开启":"开机自启：未开启";showToast(enabled?"已开启运营面板开机自动启动":"已关闭运营面板开机自动启动")}catch(error){showToast("设置开机自启失败："+error.message)}finally{button.disabled=false}});
   window.addEventListener("focus",()=>{if(!IS_CLOUD_MODE)loadStartupStatus();else if(loggedIn)refresh()});
   document.addEventListener("visibilitychange",()=>{if(!document.hidden){if(!IS_CLOUD_MODE)loadStartupStatus();else if(loggedIn){refresh();if(!cloudWs||cloudWs.readyState!==WebSocket.OPEN)connectCloudRealtime()}}});
-  async function checkLogin(){try{const data=await request("/v1/auth/status");loggedIn=data.authenticated;$("token-open").textContent=loggedIn?data.email+"　·　账号设置":"登录运营账号";$("logout-button").hidden=!loggedIn;$("remember-login").checked=Boolean(data.remembered);if(loggedIn){$("last-sync").textContent="已登录 · 正在连接实时通知";await refresh();connectRealtime()}else{$("token-dialog").showModal()}}catch(error){loggedIn=false;$("token-dialog").showModal()}}
+  async function checkLogin(){try{const data=await request("/v1/auth/status");loggedIn=data.authenticated;$("token-open").textContent=loggedIn?data.email+"　·　账号设置":"登录运营账号";$("logout-button").hidden=!loggedIn;$("remember-login").checked=Boolean(data.remembered);if(loggedIn){$("last-sync").textContent="已登录 · 正在连接实时通知";await refresh();connectRealtime();scheduleDesktopUpdateChecks()}else{$("token-dialog").showModal()}}catch(error){loggedIn=false;$("token-dialog").showModal()}}
   $("token-open").addEventListener("click",()=>{$("logout-button").hidden=!loggedIn;$("token-dialog").showModal()});
   $("login-close").addEventListener("click",()=>$("token-dialog").close());
   $("logout-button").addEventListener("click",async()=>{try{await request("/v1/auth/logout",{method:"POST",body:"{}"});loggedIn=false;closeRealtime();$("remember-login").checked=true;$("token-dialog").close();$("token-open").textContent="登录运营账号";$("last-sync").textContent="已退出登录"}catch(error){showToast("退出登录失败："+error.message)}});
-  $("token-form").addEventListener("submit",async event=>{event.preventDefault();const button=$("token-save"),feedback=$("login-feedback");button.disabled=true;button.textContent="正在登录…";feedback.className="login-feedback";feedback.textContent="正在登录，请稍候…";try{const data=await request("/v1/auth/login",{method:"POST",body:JSON.stringify({email:$("admin-email").value.trim(),password:$("admin-password").value,remember:$("remember-login").checked})});loggedIn=true;$("admin-password").value="";$("token-dialog").close();$("token-open").textContent=data.email+"　·　账号设置";await refresh();connectRealtime();showToast("运营账号登录成功")}catch(error){feedback.classList.add("error");feedback.textContent=error.message||"登录失败，请检查账号、密码和网络连接"}finally{button.disabled=false;button.textContent="登录"}});
+  $("token-form").addEventListener("submit",async event=>{event.preventDefault();const button=$("token-save"),feedback=$("login-feedback");button.disabled=true;button.textContent="正在登录…";feedback.className="login-feedback";feedback.textContent="正在登录，请稍候…";try{const data=await request("/v1/auth/login",{method:"POST",body:JSON.stringify({email:$("admin-email").value.trim(),password:$("admin-password").value,remember:$("remember-login").checked})});loggedIn=true;$("admin-password").value="";$("token-dialog").close();$("token-open").textContent=data.email+"　·　账号设置";await refresh();connectRealtime();scheduleDesktopUpdateChecks();showToast("运营账号登录成功")}catch(error){feedback.classList.add("error");feedback.textContent=error.message||"登录失败，请检查账号、密码和网络连接"}finally{button.disabled=false;button.textContent="登录"}});
   function updateTaskMode(){
     const taskType=$("task-type").value,bidding=taskType==="shopee_bid_adjustment",draftPublish=taskType==="draft_box_publish",discountCheck=taskType==="shop_discount_check",erpLoss=taskType==="erp_loss_order",infringeCheck=taskType==="infringement_check",unlistedAssign=taskType==="unlisted_product_assignment",adsAudit=taskType==="shopee_ads_audit",selected=taskType==="product_link_assignment"||bidding||draftPublish||discountCheck||erpLoss||infringeCheck||unlistedAssign||adsAudit;
     $("task-title").textContent=bidding?"Shopee 竞价调整":draftPublish?"采集箱自动上架":discountCheck?"检查店铺折扣":erpLoss?"ERP 亏损单处理":infringeCheck?"侵权商品排查":unlistedAssign?"未上架商品补全分配":adsAudit?"Shopee 广告排查":selected?"分配产品链接":"选择运营计划";
