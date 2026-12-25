@@ -690,8 +690,9 @@
     const dialog=$("result-detail-dialog"),message=String(task.message||"暂无结果说明"),sku=task.sku||taskTypeDisplay(task.task_type);
     const timing=getTaskTiming(task);
     const timePart=timing.duration?(timing.running?("开始 "+timing.startText+" · 已耗时 "+timing.duration):(timing.startText+" → "+timing.endText+" · 耗时 "+timing.duration)):formatDate(task.updated_at);
+    const workerPart=task.worker_id?(" · 执行端："+task.worker_id):"";
     $("result-detail-title").textContent=sku;
-    $("result-detail-subtitle").textContent=(task.shop_name||"未知店铺")+" · "+timePart;
+    $("result-detail-subtitle").textContent=(task.shop_name||"未知店铺")+workerPart+" · "+timePart;
     $("result-detail-status").innerHTML='<span class="status '+esc(task.status)+'">'+esc(statusNames[task.status]||task.status)+'</span>';
     const rich=renderRichResultBody(task);
     $("result-detail-rich").innerHTML=rich.html;
