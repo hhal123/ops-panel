@@ -1063,7 +1063,7 @@
     if(!banner)return;
     if(verBtn&&info&&info.current_version&&info.current_version!=="0.0.0"){
       verBtn.hidden=false;
-      verBtn.textContent=info.update_available?("v"+info.current_version+" · 有新版 v"+info.latest_version):("当前版本 v"+info.current_version+" · 检查更新");
+      verBtn.textContent=info.update_available?("有新版 v"+info.latest_version+" · 点击更新"):("v"+info.current_version+" · 检查更新");
     }
     if(!info||!info.update_available||dismissedUpdateVersion===info.latest_version){
       banner.hidden=true;
