@@ -158,3 +158,22 @@ body[data-view="create"] #home-overview{display:block!important}body[data-view="
 .download-done-path-box{display:grid;gap:6px;padding:12px 14px;border:1px solid #dce6f5;border-radius:11px;background:#f7faff;margin-bottom:16px}
 .download-done-path-box strong{color:#1b2f4e;font-size:14px;word-break:break-all}
 .download-done-path-box code{color:#5a6d87;font-size:12px;line-height:1.5;font-family:ui-monospace,Consolas,"Microsoft YaHei",sans-serif;word-break:break-all;user-select:all}
+@media(max-width:780px){
+  .batch-detail-table-wrap{overflow-x:hidden;border-radius:12px;background:#f8fafd}
+  .batch-detail-table{min-width:0;width:100%;display:block}
+  .batch-detail-table thead{display:none}
+  .batch-detail-table tbody{display:flex;flex-direction:column;gap:8px;padding:8px}
+  .batch-detail-table tr{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"shop status" "task task" "worker time" "result result" "actions actions";gap:6px 10px;padding:12px;border:1px solid #e2eaf4;border-radius:11px;background:#fff}
+  .batch-detail-table td{display:block;padding:0;border:0;min-width:0}
+  .batch-detail-table td.col-shop{grid-area:shop;font-size:14px;font-weight:750;color:#1b2f4e;word-break:break-all;align-self:center}
+  .batch-detail-table td.col-status{grid-area:status;justify-self:end;align-self:center}
+  .batch-detail-table td.col-task{grid-area:task;font-size:12px;color:#5a6c85;line-height:1.45}
+  .batch-detail-table td.col-worker{grid-area:worker;font-size:11px;color:#7a8ba3;align-self:center}
+  .batch-detail-table td.col-worker::before{content:"执行端："}
+  .batch-detail-table td.col-time{grid-area:time;justify-self:end;text-align:right}
+  .batch-detail-table td.col-time .task-time-cell{align-items:flex-end}
+  .batch-detail-table td.col-result{grid-area:result;margin-top:4px}
+  .batch-detail-table td.col-result .batch-detail-result{max-width:none;width:100%;padding:9px 11px;border:1px solid #dce6f5;border-radius:9px;background:#f7faff}
+  .batch-detail-table td.col-actions{grid-area:actions;display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+  .batch-detail-table td.col-actions.is-empty{display:none}
+}
