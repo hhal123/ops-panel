@@ -256,7 +256,7 @@
     return false;
   }
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1522";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1525";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -468,7 +468,7 @@
   function renderShopGroupManageList(){
     const box=$("shop-group-manage-list"),fb=$("shop-group-manage-feedback");
     if(!box)return;
-    const summary=collectShopGroupsSummary();
+    const summary=getAllShopGroupsSummary();
     if(fb&&!manageGroupBusy)fb.textContent="";
     if(!summary.groups.length){
       manageGroupMode={type:"",group:""};
@@ -504,7 +504,7 @@
     if(newG===oldG){manageGroupMode={type:"",group:""};renderShopGroupManageList();return}
     const memberIds=shops.filter(s=>normalizeShopGroups(s.shop_groups).includes(oldG)).map(s=>String(s.id));
     if(!memberIds.length){manageGroupMode={type:"",group:""};renderShopGroupManageList();return}
-    const mergedIntoExisting=collectShopGroupsSummary().groups.some(x=>x.name===newG);
+    const mergedIntoExisting=getAllShopGroupsSummary().groups.some(x=>x.name===newG);
     manageGroupBusy=true;
     if(fb)fb.textContent="正在更新分组名…";
     renderShopGroupManageList();
