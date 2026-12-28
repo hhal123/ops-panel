@@ -256,7 +256,7 @@
     return false;
   }
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1735";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1755";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -867,33 +867,104 @@
     }
     if(type==="erp_loss_order"){
       const pg=msg.match(/共扫描\s*(\d+)\s*页/), cf=msg.match(/本次确认亏损单\s*(\d+)\s*单/), sk=msg.match(/跳过非亏本异常单\s*(\d+)\s*单/), td=msg.match(/今日累计亏损单\s*(\d+)\s*单/);
-      const excSec=msg.match(/今日累计\s*≥\s*(\d+)\s*单亏损的\s*Item ID[^：:]*[：:](.+)$/);
+      const thrM=msg.match(/今日累计\s*≥\s*(\d+)\s*单亏损/);
+      const thresholdTxt=thrM?thrM[1]:"5";
       const excItems=[];
-      if(excSec){
-        excSec[2].split(/[；;]/).forEach(seg=>{
-          const r=seg.trim().match(/^(\d{5,})[（(]\s*(\d+)\s*单[，,]?\s*(?:状态[：:]?\s*)?([^）)]*)[）)]/);
-          if(r)excItems.push({id:r[1],count:r[2],state:(r[3]||"—").trim()});
+      const excLineRe=/超标亏损\s*\|\s*ItemID:\s*([^|\n]+?)\s*\|\s*SKU:\s*([^|\n]+?)\s*\|\s*状态:\s*([^|\n]+?)\s*\|\s*累计\s*(\d+)\s*单\s*\|\s*订单号:\s*([^\n]+)/g;
+      let em;
+      while((em=excLineRe.exec(msg))!==null){
+        excItems.push({
+          id:em[1].trim(),
+          sku:em[2].trim(),
+          state:em[3].trim()||"未知",
+          count:em[4].trim(),
+          orders:em[5].trim(),
         });
       }
-      if(pg||cf||td||excItems.length){
+      // Backwards-compatible parser for historical single-line exceeded items
+      if(!excItems.length){
+        const excSec=msg.match(/今日累计\s*≥\s*(\d+)\s*单亏损的\s*Item ID[^：:\n]*[：:]([^\n]+)/);
+        if(excSec){
+          excSec[2].split(/[；;]/).forEach(seg=>{
+            const s=seg.trim();
+            const r1=s.match(/^(\d{5,})[（(]\s*(?:状态[：:]?\s*)?([^，,）)]+)[，,]\s*累计\s*(\d+)\s*单[）)]/);
+            const r2=s.match(/^(\d{5,})[（(]\s*(\d+)\s*单[，,]?\s*(?:状态[：:]?\s*)?([^）)]*)[）)]/);
+            if(r1)excItems.push({id:r1[1],sku:"—",state:(r1[2]||"—").trim(),count:r1[3],orders:"—"});
+            else if(r2)excItems.push({id:r2[1],sku:"—",state:(r2[3]||"—").trim(),count:r2[2],orders:"—"});
+          });
+        }
+      }
+      const processedItems=[];
+      const procLineRe=/已处理亏损\s*\|\s*订单号:\s*([^|\n]+?)\s*\|\s*ItemID:\s*([^|\n]+?)\s*\|\s*SKU:\s*([^|\n]+?)\s*\|\s*状态:\s*([^\n]+)/g;
+      let pm;
+      while((pm=procLineRe.exec(msg))!==null){
+        processedItems.push({
+          orderId:pm[1].trim(),
+          itemId:pm[2].trim(),
+          sku:pm[3].trim(),
+          state:pm[4].trim()||"未知",
+        });
+      }
+      if(pg||cf||td||excItems.length||processedItems.length){
         out.structured=true;
+        const hasTabs=excItems.length>0||processedItems.length>0;
         if(pg)out.kpis.push({label:"扫描页数",value:pg[1]+" 页",tone:""});
-        if(cf)out.kpis.push({label:"本次确认亏本",value:cf[1]+" 单",tone:Number(cf[1])>0?"info":""});
+        if(cf)out.kpis.push({label:"本次确认亏本",value:cf[1]+" 单",tone:Number(cf[1])>0?"info":"",tabKey:hasTabs?"processed":""});
         if(sk)out.kpis.push({label:"跳过非亏本异常",value:sk[1]+" 单",tone:"warn"});
         if(td)out.kpis.push({label:"今日累计亏损",value:td[1]+" 单",tone:excItems.length?"warn":"ok"});
+        out.kpis.push({label:"今日 ≥ "+thresholdTxt+" 单超标",value:excItems.length+" 个",tone:excItems.length?"err":"ok",tabKey:hasTabs?"exceeded":""});
         if(cf)out.pills.push({text:"确认亏本 "+cf[1]+" 单",tone:"info"});
         if(td)out.pills.push({text:"今日累计 "+td[1]+" 单",tone:""});
-        out.pills.push(excItems.length?{text:"超 5 单商品 "+excItems.length+" 个",tone:"err"}:{text:"无超标商品",tone:"ok"});
-        if(excItems.length){
-          out.table={
-            title:"今日累计 ≥ "+(excSec?excSec[1]:"5")+" 单亏损商品（需运营核查）",
-            copyLabel:"复制超标 Item ID",
-            copyText:excItems.map(x=>x.id).join("\n"),
-            headers:["#","Item ID（点按复制）","今日亏损单数","商品状态"],
-            rows:excItems.map((x,i)=>[String(i+1),{code:x.id},{pill:x.count+" 单",tone:"err"},{pill:x.state||"—",tone:"warn"}]),
+        out.pills.push(excItems.length?{text:"超 "+thresholdTxt+" 单商品 "+excItems.length+" 个",tone:"err"}:{text:"无超标商品",tone:"ok"});
+        if(hasTabs){
+          const excSkus=Array.from(new Set(excItems.flatMap(x=>String(x.sku||"").split(/[、,，\s]+/)).filter(s=>s&&s!=="—")));
+          const procSkus=Array.from(new Set(processedItems.flatMap(x=>String(x.sku||"").split(/[、,，\s]+/)).filter(s=>s&&s!=="—")));
+          out.defaultTab=excItems.length?"exceeded":"processed";
+          out.tabs={
+            exceeded:excItems.length?{
+              table:{
+                title:"今日累计 ≥ "+thresholdTxt+" 单亏损商品（共 "+excItems.length+" 个，需运营核查）",
+                filterPlaceholder:"筛选 Item ID / SKU / 订单号…",
+                copyLabel:"复制全部 Item ID",
+                copyText:excItems.map(x=>x.id).join("\n"),
+                extraCopyLabel:excSkus.length?"复制全部 SKU":"",
+                extraCopyText:excSkus.join("\n"),
+                headers:["#","Item ID（点按复制）","SKU（点按复制）","累计单数","商品状态","订单号（点按复制）"],
+                rows:excItems.map((x,i)=>[
+                  String(i+1),
+                  {code:x.id},
+                  x.sku&&x.sku!=="—"?{code:x.sku}:"—",
+                  {pill:x.count+" 单",tone:"err"},
+                  {pill:x.state||"—",tone:"warn"},
+                  x.orders&&x.orders!=="—"?{code:x.orders}:"—",
+                ]),
+              },
+            }:{
+              callout:{tone:"ok",text:"今日暂无累计 ≥ "+thresholdTxt+" 单亏损的商品，无需额外清理。"},
+            },
+            processed:processedItems.length?{
+              table:{
+                title:"本次已处理亏损单明细（共 "+processedItems.length+" 条）",
+                filterPlaceholder:"筛选订单号 / Item ID / SKU…",
+                copyLabel:"复制全部订单号",
+                copyText:Array.from(new Set(processedItems.map(x=>x.orderId).filter(s=>s&&s!=="—"))).join("\n"),
+                extraCopyLabel:procSkus.length?"复制全部 SKU":"",
+                extraCopyText:procSkus.join("\n"),
+                headers:["#","订单号（点按复制）","Item ID（点按复制）","SKU（点按复制）","商品状态"],
+                rows:processedItems.map((x,i)=>[
+                  String(i+1),
+                  x.orderId&&x.orderId!=="—"?{code:x.orderId}:"—",
+                  x.itemId&&x.itemId!=="—"?{code:x.itemId}:"—",
+                  x.sku&&x.sku!=="—"?{code:x.sku}:"—",
+                  {pill:x.state||"未知",tone:"info"},
+                ]),
+              },
+            }:{
+              callout:{tone:"info",text:"本次未确认新的亏损单（或该记录为升级前的历史任务）。"},
+            },
           };
         }else{
-          out.callout={tone:"ok",text:"今日暂无累计 ≥ 5 单亏损的商品，无需额外清理。"};
+          out.callout={tone:"ok",text:"今日暂无累计 ≥ "+thresholdTxt+" 单亏损的商品，本次也未产生新的亏损单。"};
         }
         return out;
       }
