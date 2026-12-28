@@ -91,6 +91,18 @@
     }
     if(p==="/v1/auth/logout"&&method==="POST"){cloudSaveSession(null,false);return {ok:true}}
     if(p==="/v1/dashboard"&&method==="GET")return cloudRpc("ops_get_dashboard",{});
+    if(p==="/v1/admin/failed-tasks"&&method==="GET"){
+      const hours=Math.max(1,Math.min(168,Number(url.searchParams.get("hours")||24)||24));
+      const limit=Math.max(1,Math.min(500,Number(url.searchParams.get("limit")||300)||300));
+      try{
+        return await cloudRpc("ops_admin_list_failed_tasks",{p_hours:hours,p_limit:limit});
+      }catch(err){
+        if(String(err.message||"").includes("ops_admin_list_failed_tasks")){
+          throw new Error("请先在 Supabase SQL Editor 执行「管理员全员异常监控升级.sql」后再查看全员异常");
+        }
+        throw err;
+      }
+    }
     if(p==="/v1/product-categories"&&method==="GET"){
       const session=await cloudEnsureSession();
       const rows=await cloudFetch("/rest/v1/ops_product_categories?select=id,name,sku_prefix,created_at,updated_at&order=name.asc","GET",null,session.access_token);
@@ -256,21 +268,21 @@
     return false;
   }
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1755";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1935";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
       if($("startup-toggle"))$("startup-toggle").hidden=true;
     }
     const sidebar=document.querySelector(".sidebar"),foot=sidebar.querySelector(".sidebar-foot");sidebar.querySelectorAll(".side-link,.side-caption").forEach(node=>node.remove());
-    const navigation='<nav class="workbench-nav" aria-label="主导航"><span class="nav-caption">工作空间</span><a class="side-link" data-view-link="home" href="#home-overview">工作台</a><a class="side-link" data-view-link="create" href="#dispatch">新建任务</a><a class="side-link" data-view-link="history" href="#tasks">任务记录</a><span class="nav-caption nav-caption-secondary">管理</span><a class="side-link" data-view-link="shops" href="#shop-config">配置</a></nav>';
+    const navigation='<nav class="workbench-nav" aria-label="主导航"><span class="nav-caption">工作空间</span><a class="side-link" data-view-link="home" href="#home-overview">工作台</a><a class="side-link" data-view-link="create" href="#dispatch">新建任务</a><a class="side-link" data-view-link="history" href="#tasks">任务记录</a><span class="nav-caption nav-caption-secondary">管理</span><a class="side-link" data-view-link="shops" href="#shop-config">配置</a><a class="side-link" data-view-link="admin-alerts" href="#admin-alerts" id="nav-admin-alerts" hidden>全员异常<span class="admin-alert-badge" id="nav-admin-alerts-badge" hidden>0</span></a></nav>';
     sidebar.insertBefore(Object.assign(document.createElement("div"),{innerHTML:navigation}).firstElementChild,foot);
     const main=document.querySelector(".main-content"),header=main.querySelector(".topbar");document.body.append($("batch-detail-dialog"));const resultDialog=document.createElement("dialog");resultDialog.id="result-detail-dialog";resultDialog.className="result-detail-dialog";resultDialog.setAttribute("aria-labelledby","result-detail-title");resultDialog.innerHTML='<div class="result-detail-shell"><header class="result-detail-header"><div><span class="section-index">执行结果详情</span><h2 id="result-detail-title">结果说明</h2><p id="result-detail-subtitle"></p></div><button class="dialog-close" id="result-detail-close" type="button" aria-label="关闭结果详情">×</button></header><div id="result-detail-status" class="result-detail-status"></div><div id="result-detail-body" class="result-detail-body"><div id="result-detail-rich"></div><details id="result-raw-details" class="result-raw-details"><summary>查看原始结果文本</summary><pre id="result-detail-content" class="result-detail-content"></pre></details></div><div class="result-detail-actions"><button class="secondary-button" id="result-detail-copy" type="button">复制详情</button><button class="primary-button" id="result-detail-done" type="button">关闭</button></div></div>';document.body.append(resultDialog);
     header.insertAdjacentHTML("afterend",'<section class="workbench-home" id="home-overview"><div class="home-heading"><div><span class="home-kicker">运营计划</span><h2>选择计划并开始处理</h2><p>选择下方计划，填写任务信息后提交即可。</p></div></div><div class="home-dashboard-grid"><section class="card home-panel home-recent-panel"><div class="home-panel-heading"><h3>最近任务</h3><button class="text-link" type="button" data-view-link="history">查看近 3 天批次 →</button></div><div id="home-recent" class="home-list"></div></section></div></section>');
     const metrics=main.querySelector(".metrics");metrics.hidden=true;const dashboard=$("home-overview").querySelector(".home-dashboard-grid");dashboard.prepend(main.querySelector("#dispatch"));dashboard.append($("home-overview").querySelector(".home-recent-panel"));
-    const mobile=document.createElement("nav");mobile.className="mobile-workbench-nav";mobile.setAttribute("aria-label","主导航");mobile.innerHTML='<a data-view-link="home" href="#home-overview"><span>⌂</span>工作台</a><a data-view-link="create" href="#dispatch"><span>＋</span>新建任务</a><a data-view-link="history" href="#tasks"><span>▤</span>任务记录</a><a data-view-link="shops" href="#shop-config"><span>⚙</span>配置</a>';document.body.append(mobile);
+    const mobile=document.createElement("nav");mobile.className="mobile-workbench-nav";mobile.setAttribute("aria-label","主导航");mobile.innerHTML='<a data-view-link="home" href="#home-overview"><span>⌂</span>工作台</a><a data-view-link="create" href="#dispatch"><span>＋</span>新建任务</a><a data-view-link="history" href="#tasks"><span>▤</span>任务记录</a><a data-view-link="shops" href="#shop-config"><span>⚙</span>配置</a><a data-view-link="admin-alerts" href="#admin-alerts" id="mobile-nav-admin-alerts" hidden><span>!</span>全员异常</a>';document.body.append(mobile);
     document.body.dataset.view="home";header.querySelector(".eyebrow").textContent="运营工作台 / 工作台";header.querySelector("h1").textContent="工作台";document.querySelectorAll('[data-view-link="home"]').forEach(item=>item.classList.add("active"));document.querySelectorAll(".metric-card").forEach((card,index)=>{card.tabIndex=0;card.setAttribute("role","button");card.addEventListener("click",()=>document.querySelector('.workbench-nav [data-view-link="history"]')?.click());card.addEventListener("keydown",event=>{if(event.key==="Enter"||event.key===" "){event.preventDefault();card.click()}})});
-    document.addEventListener("click",event=>{const link=event.target.closest("[data-view-link]");if(!link)return;event.preventDefault();event.stopImmediatePropagation();const view=link.dataset.viewLink;document.body.dataset.view=view;$("shop-config").hidden=view!=="shops";document.querySelectorAll("[data-view-link]").forEach(item=>item.classList.toggle("active",item.dataset.viewLink===view));const titles={home:["运营工作台 / 工作台","工作台"],create:["我的任务 / 新建任务","新建任务"],history:["我的任务 / 近 3 天批次","近 3 天任务批次"],shops:["配置中心 / 店铺配置","配置"]};const [crumb,title]=titles[view]||titles.home;header.querySelector(".eyebrow").textContent=crumb;header.querySelector("h1").textContent=title;if(view==="shops")renderShopConfig();window.scrollTo({top:0,behavior:"smooth"})},true);
+    document.addEventListener("click",event=>{const link=event.target.closest("[data-view-link]");if(!link)return;event.preventDefault();event.stopImmediatePropagation();const view=link.dataset.viewLink;if(view==="admin-alerts"&&!currentUserIsAdmin)return;document.body.dataset.view=view;$("shop-config").hidden=view!=="shops";if($("admin-alerts"))$("admin-alerts").hidden=view!=="admin-alerts";document.querySelectorAll("[data-view-link]").forEach(item=>item.classList.toggle("active",item.dataset.viewLink===view));const titles={home:["运营工作台 / 工作台","工作台"],create:["我的任务 / 新建任务","新建任务"],history:["我的任务 / 近 3 天批次","近 3 天任务批次"],shops:["配置中心 / 店铺配置","配置"],"admin-alerts":["管理员监控 / 全员异常","全员异常任务"]};const [crumb,title]=titles[view]||titles.home;header.querySelector(".eyebrow").textContent=crumb;header.querySelector("h1").textContent=title;if(view==="shops")renderShopConfig();if(view==="admin-alerts")loadAdminFailedTasks();window.scrollTo({top:0,behavior:"smooth"})},true);
   }
   const taskTypeNames={product_link_assignment:"产品链接分配",shopee_bid_adjustment:"Shopee 竞价调整",draft_box_publish:"采集箱自动上架",shop_discount_check:"检查店铺折扣",erp_loss_order:"ERP 亏损单处理",infringement_check:"侵权商品排查",unlisted_product_assignment:"未上架商品补全分配",shopee_ads_audit:"Shopee 广告排查"};
   const taskTypeDisplay=value=>taskTypeNames[value]||String(value||"产品链接分配");
@@ -1144,13 +1156,14 @@
     return '<div class="task-time-cell"><span>'+esc(formatDate(task.updated_at||task.created_at))+'</span></div>';
   }
   function openResultDetails(taskId){
-    const task=tasks.find(item=>String(item.id)===String(taskId));if(!task)return;
+    const task=tasks.find(item=>String(item.id)===String(taskId))||(adminFailedData.tasks||[]).find(item=>String(item.id)===String(taskId));if(!task)return;
     const dialog=$("result-detail-dialog"),message=String(task.message||"暂无结果说明"),sku=task.sku||taskTypeDisplay(task.task_type);
     const timing=getTaskTiming(task);
     const timePart=timing.duration?(timing.running?("开始 "+timing.startText+" · 已耗时 "+timing.duration):(timing.startText+" → "+timing.endText+" · 耗时 "+timing.duration)):formatDate(task.updated_at);
+    const ownerPart=task.owner_email?(" · 运营："+task.owner_email):"";
     const workerPart=task.worker_id?(" · 执行端："+task.worker_id):"";
     $("result-detail-title").textContent=sku;
-    $("result-detail-subtitle").textContent=(task.shop_name||"未知店铺")+workerPart+" · "+timePart;
+    $("result-detail-subtitle").textContent=(task.shop_name||"未知店铺")+ownerPart+workerPart+" · "+timePart;
     $("result-detail-status").innerHTML='<span class="status '+esc(task.status)+'">'+esc(statusNames[task.status]||task.status)+'</span>';
     const rich=renderRichResultBody(task);
     $("result-detail-rich").innerHTML=rich.html;
@@ -1332,12 +1345,113 @@
     const dialog=$("batch-detail-dialog");if(dialog.open&&dialog.dataset.batchId){const active=batches.find(batch=>batch.batch_id===dialog.dataset.batchId);if(active)renderBatchDetails(active)}
     renderHome();
   }
+  let currentUserIsAdmin=false;
+  let adminFailedHours=24;
+  let adminFailedData={hours:24,total:0,operator_count:0,shop_count:0,tasks:[]};
+  let adminFailedOwnerFilter="";
+  let adminFailedTypeFilter="";
+  let adminFailedSearchQuery="";
+  let adminFailedLoading=false;
+  let adminFailedError="";
+  let adminFailedFetchedAt="";
+  function updateAdminNavVisibility(){
+    const side=$("nav-admin-alerts"), mob=$("mobile-nav-admin-alerts");
+    if(side)side.hidden=!currentUserIsAdmin;
+    if(mob)mob.hidden=!currentUserIsAdmin;
+    if(!currentUserIsAdmin&&document.body.dataset.view==="admin-alerts"){
+      document.querySelector('.workbench-nav [data-view-link="home"]')?.click();
+    }
+  }
+  function updateAdminAlertBadge(count){
+    const badge=$("nav-admin-alerts-badge");
+    if(!badge)return;
+    const n=Number(count||0);
+    badge.hidden=n<=0||!currentUserIsAdmin;
+    badge.textContent=n>99?"99+":String(n);
+  }
+  function getFilteredAdminFailedTasks(){
+    const q=String(adminFailedSearchQuery||"").trim().toLowerCase();
+    return (adminFailedData.tasks||[]).filter(t=>{
+      if(adminFailedOwnerFilter&&String(t.owner_email||t.owner_name||"")!==adminFailedOwnerFilter)return false;
+      if(adminFailedTypeFilter&&String(t.task_type||"")!==adminFailedTypeFilter)return false;
+      if(!q)return true;
+      const hay=[t.shop_name,t.zhanfu_name,t.site,t.owner_email,t.owner_name,t.worker_id,taskTypeDisplay(t.task_type),t.message].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  }
+  function renderAdminFailedTasks(){
+    const kpiBox=$("admin-alerts-kpis"), listBox=$("admin-alerts-list");
+    if(!kpiBox||!listBox)return;
+    document.querySelectorAll("#admin-alerts-hours [data-admin-hours]").forEach(btn=>{
+      btn.classList.toggle("active",Number(btn.dataset.adminHours)===Number(adminFailedHours));
+    });
+    const all=adminFailedData.tasks||[];
+    const ownerSel=$("admin-alerts-owner-filter");
+    if(ownerSel){
+      const owners=Array.from(new Map(all.map(t=>[String(t.owner_email||t.owner_name||"未知运营"),String(t.owner_name||t.owner_email||"未知运营")])).entries()).sort((a,b)=>a[0].localeCompare(b[0],"zh-CN"));
+      const cur=adminFailedOwnerFilter;
+      ownerSel.innerHTML='<option value="">全部运营（'+owners.length+'）</option>'+owners.map(([val,label])=>'<option value="'+esc(val)+'"'+(val===cur?' selected':'')+'>'+esc(label+(val&&label!==val?' ('+val+')':''))+'</option>').join("");
+    }
+    const typeSel=$("admin-alerts-type-filter");
+    if(typeSel){
+      const types=Array.from(new Set(all.map(t=>String(t.task_type||"")).filter(Boolean)));
+      const cur=adminFailedTypeFilter;
+      typeSel.innerHTML='<option value="">全部任务类型</option>'+types.map(tp=>'<option value="'+esc(tp)+'"'+(tp===cur?' selected':'')+'>'+esc(taskTypeDisplay(tp))+'</option>').join("");
+    }
+    const filtered=getFilteredAdminFailedTasks();
+    const filtOps=new Set(filtered.map(t=>String(t.owner_email||t.owner_user_id||"")).filter(Boolean)).size;
+    const filtShops=new Set(filtered.map(t=>String(t.shop_name||"")).filter(Boolean)).size;
+    kpiBox.innerHTML=
+      '<div class="result-kpi-card '+(filtered.length?'err':'ok')+'"><span>异常任务数</span><strong>'+filtered.length+'</strong></div>'+
+      '<div class="result-kpi-card"><span>涉及运营</span><strong>'+filtOps+'</strong></div>'+
+      '<div class="result-kpi-card"><span>涉及店铺</span><strong>'+filtShops+'</strong></div>'+
+      '<div class="result-kpi-card info"><span>最近刷新</span><strong style="font-size:15px">'+esc(adminFailedFetchedAt||"—")+'</strong></div>';
+    if(adminFailedLoading&&!all.length){
+      listBox.innerHTML='<div class="admin-alert-empty">正在拉取全团队异常任务…</div>';
+      return;
+    }
+    if(adminFailedError){
+      listBox.innerHTML='<div class="result-callout err">'+esc(adminFailedError)+'</div>';
+      return;
+    }
+    if(!filtered.length){
+      listBox.innerHTML='<div class="admin-alert-empty">🎉 所选条件下暂无失败或需处理的任务！</div>';
+      return;
+    }
+    listBox.innerHTML=filtered.map((t,idx)=>{
+      const timing=getTaskTiming(t);
+      const timeLabel=formatDate(t.finished_at||t.updated_at||t.created_at)+(timing.duration?' · 耗时 '+timing.duration:'');
+      const ownerLabel=t.owner_name&&t.owner_email&&t.owner_name!==t.owner_email?(t.owner_name+' · '+t.owner_email):(t.owner_email||t.owner_name||'未知运营');
+      return '<article class="admin-alert-card" data-admin-alert-idx="'+idx+'"><div class="admin-alert-card-head"><div class="admin-alert-meta"><span class="admin-alert-shop">'+esc(t.shop_name||'未知店铺')+'</span>'+(t.site?'<span class="result-inline-pill">'+esc(t.site)+'</span>':'')+'<span class="result-inline-pill info">'+esc(taskTypeDisplay(t.task_type))+'</span><span class="result-inline-pill warn">'+esc(ownerLabel)+'</span>'+(t.worker_id?'<span class="result-inline-pill">执行端：'+esc(t.worker_id)+'</span>':'')+'</div><span class="admin-alert-time">'+esc(timeLabel)+'</span></div><p class="admin-alert-msg">'+esc(String(t.message||'无报错详情').replace(/\s+/g,' ').trim())+'</p><div class="admin-alert-foot"><span style="font-size:11px;color:#8292a8">批次 '+esc(String(t.batch_id||'').slice(0,12))+(t.sku?' · SKU '+esc(t.sku):'')+'</span><div style="display:flex;gap:6px"><button type="button" class="result-mini-btn" data-admin-alert-copy="'+idx+'">复制此条</button><button type="button" class="result-mini-btn result-mini-btn-primary" data-admin-alert-detail="'+idx+'">查看完整详情</button></div></div></article>';
+    }).join("");
+  }
+  async function loadAdminFailedTasks(silent=false){
+    if(!loggedIn||!currentUserIsAdmin)return;
+    adminFailedLoading=true;
+    adminFailedError="";
+    if(!silent)renderAdminFailedTasks();
+    try{
+      const data=await request("/v1/admin/failed-tasks?hours="+encodeURIComponent(adminFailedHours)+"&limit=300");
+      adminFailedData=data||{hours:adminFailedHours,total:0,operator_count:0,shop_count:0,tasks:[]};
+      adminFailedFetchedAt=new Date().toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+      updateAdminAlertBadge(adminFailedData.total||0);
+    }catch(error){
+      adminFailedError=error.message||"读取全员异常失败";
+      if(!silent)showToast(adminFailedError);
+    }finally{
+      adminFailedLoading=false;
+      if(document.body.dataset.view==="admin-alerts"||!silent)renderAdminFailedTasks();
+    }
+  }
   function formatDate(value){if(!value)return"—";const date=new Date(value);return Number.isNaN(date.getTime())?value:date.toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})}
   async function refresh(){
     if(!loggedIn)return;if(deleteInFlight){refreshPending=true;return}if(refreshInFlight){refreshPending=true;return}
     refreshInFlight=true;
     try{
-      const dashboard=await request("/v1/dashboard");shops=dashboard.shops||[];productCategories=dashboard.product_categories||[];batches=dashboard.batches||[];const recentIds=new Set(recentBatches().map(batch=>batch.batch_id));tasks=tasks.filter(task=>recentIds.has(task.batch_id)||isWithinRecentDays(task.created_at));for(const id of loadedBatchIds)if(!recentIds.has(id))loadedBatchIds.delete(id);for(const id of batchStates.keys())if(!batches.some(batch=>batch.batch_id===id))batchStates.delete(id);realtimeTaskStates.clear();realtimeBatches.clear();
+      const dashboard=await request("/v1/dashboard");
+      currentUserIsAdmin=Boolean(dashboard&&dashboard.is_admin);
+      updateAdminNavVisibility();
+      shops=dashboard.shops||[];productCategories=dashboard.product_categories||[];batches=dashboard.batches||[];const recentIds=new Set(recentBatches().map(batch=>batch.batch_id));tasks=tasks.filter(task=>recentIds.has(task.batch_id)||isWithinRecentDays(task.created_at));for(const id of loadedBatchIds)if(!recentIds.has(id))loadedBatchIds.delete(id);for(const id of batchStates.keys())if(!batches.some(batch=>batch.batch_id===id))batchStates.delete(id);realtimeTaskStates.clear();realtimeBatches.clear();
       const completed=recentBatches().filter(batch=>batch.is_complete&&batchTasksNeedReload(batch.batch_id)).slice(0,12);
       const newlyCompleted=completed.filter(batch=>batchesInitialized&&batchStates.get(batch.batch_id)!==true);
       if(completed.length){
@@ -1354,6 +1468,7 @@
         try{await loadBatchTasks(openBatchId,true)}catch{}
       }
       batches.forEach(batch=>batchStates.set(batch.batch_id,Boolean(batch.is_complete)));batchesInitialized=true;renderShops();renderTasks();$("last-sync").textContent="最近同步 "+new Date().toLocaleTimeString("zh-CN");
+      if(currentUserIsAdmin){loadAdminFailedTasks(document.body.dataset.view!=="admin-alerts").catch(()=>{})}
     }catch(error){
       $("last-sync").textContent="同步失败 · 可点击手动刷新";
       if(error.message.includes("请先登录")){loggedIn=false;closeRealtime();$("token-dialog").showModal()}
@@ -1734,7 +1849,7 @@
   async function checkLogin(){loadSavedAccounts();try{const data=await request("/v1/auth/status");loggedIn=data.authenticated;currentOperatorEmail=loggedIn?(data.email||""):"";$("token-open").textContent=loggedIn?currentOperatorEmail+"　·　账号设置":"登录运营账号";$("logout-button").hidden=!loggedIn;$("remember-login").checked=Boolean(data.remembered||true);renderSavedAccounts();if(loggedIn){$("last-sync").textContent="已登录 · 正在连接实时通知";scheduleDesktopUpdateChecks();await refresh();connectRealtime()}else{$("token-dialog").showModal()}}catch(error){loggedIn=false;currentOperatorEmail="";renderSavedAccounts();$("token-dialog").showModal()}}
   $("token-open").addEventListener("click",()=>{$("logout-button").hidden=!loggedIn;if($("login-feedback"))$("login-feedback").textContent="";loadSavedAccounts();$("token-dialog").showModal()});
   $("login-close").addEventListener("click",()=>$("token-dialog").close());
-  $("logout-button").addEventListener("click",async()=>{try{await request("/v1/auth/logout",{method:"POST",body:"{}"});loggedIn=false;currentOperatorEmail="";closeRealtime();shops=[];batches=[];tasks=[];lastShopConfigHtml="";renderShops();renderTasks();$("remember-login").checked=true;$("token-dialog").close();$("token-open").textContent="登录运营账号";$("last-sync").textContent="已退出登录";renderSavedAccounts()}catch(error){showToast("退出登录失败："+error.message)}});
+  $("logout-button").addEventListener("click",async()=>{try{await request("/v1/auth/logout",{method:"POST",body:"{}"});loggedIn=false;currentOperatorEmail="";currentUserIsAdmin=false;adminFailedData={hours:24,total:0,operator_count:0,shop_count:0,tasks:[]};updateAdminNavVisibility();updateAdminAlertBadge(0);closeRealtime();shops=[];batches=[];tasks=[];lastShopConfigHtml="";renderShops();renderTasks();$("remember-login").checked=true;$("token-dialog").close();$("token-open").textContent="登录运营账号";$("last-sync").textContent="已退出登录";renderSavedAccounts()}catch(error){showToast("退出登录失败："+error.message)}});
   $("token-form").addEventListener("submit",async event=>{event.preventDefault();const email=$("admin-email").value.trim(),password=$("admin-password").value,remember=$("remember-login").checked;const hasSaved=savedAccounts.some(a=>a.email.toLowerCase()===email.toLowerCase());if(!password&&!hasSaved){const fb=$("login-feedback");if(fb){fb.className="login-feedback error";fb.textContent="请输入密码"}return}await performOperatorLogin({email,password,remember,rememberPassword:remember,useSaved:!password&&hasSaved})});
   function updateTaskMode(){
     const taskType=$("task-type").value,bidding=taskType==="shopee_bid_adjustment",draftPublish=taskType==="draft_box_publish",discountCheck=taskType==="shop_discount_check",erpLoss=taskType==="erp_loss_order",infringeCheck=taskType==="infringement_check",unlistedAssign=taskType==="unlisted_product_assignment",adsAudit=taskType==="shopee_ads_audit",selected=taskType==="product_link_assignment"||bidding||draftPublish||discountCheck||erpLoss||infringeCheck||unlistedAssign||adsAudit;
@@ -1860,6 +1975,38 @@
     configCheckedShopIds.clear();
     lastShopConfigHtml="";
     renderShopConfig();
+  });
+  $("admin-alerts-hours")?.addEventListener("click",event=>{
+    const btn=event.target.closest("[data-admin-hours]");
+    if(!btn)return;
+    adminFailedHours=Number(btn.dataset.adminHours)||24;
+    loadAdminFailedTasks();
+  });
+  $("admin-alerts-owner-filter")?.addEventListener("change",event=>{adminFailedOwnerFilter=event.target.value||"";renderAdminFailedTasks()});
+  $("admin-alerts-type-filter")?.addEventListener("change",event=>{adminFailedTypeFilter=event.target.value||"";renderAdminFailedTasks()});
+  $("admin-alerts-search")?.addEventListener("input",event=>{adminFailedSearchQuery=event.target.value||"";renderAdminFailedTasks()});
+  $("admin-alerts-refresh")?.addEventListener("click",()=>loadAdminFailedTasks());
+  $("admin-alerts-copy-all")?.addEventListener("click",async event=>{
+    const rows=getFilteredAdminFailedTasks();
+    if(!rows.length)return showToast("当前没有可复制的异常任务");
+    const lines=rows.map((t,i)=>`${i+1}. [${formatDate(t.finished_at||t.updated_at||t.created_at)}] 运营=${t.owner_email||t.owner_name} | 店铺=${t.shop_name}(${t.site||"?"}) | 任务=${taskTypeDisplay(t.task_type)} | 执行端=${t.worker_id||"—"} | 报错=${String(t.message||"").replace(/\s+/g," ").trim()}`);
+    await copyTextReliable(lines.join("\n"),event.currentTarget,"已复制 "+rows.length+" 条异常汇总");
+  });
+  $("admin-alerts-list")?.addEventListener("click",async event=>{
+    const copyBtn=event.target.closest("[data-admin-alert-copy]");
+    if(copyBtn){
+      const t=getFilteredAdminFailedTasks()[Number(copyBtn.dataset.adminAlertCopy)];
+      if(!t)return;
+      const text=`[${formatDate(t.finished_at||t.updated_at||t.created_at)}] 运营=${t.owner_email||t.owner_name} | 店铺=${t.shop_name}(${t.site||"?"}) | 任务=${taskTypeDisplay(t.task_type)} | 执行端=${t.worker_id||"—"}\n${t.message||""}`;
+      await copyTextReliable(text,copyBtn,"已复制该条异常详情");
+      return;
+    }
+    const detailBtn=event.target.closest("[data-admin-alert-detail]");
+    if(detailBtn){
+      const t=getFilteredAdminFailedTasks()[Number(detailBtn.dataset.adminAlertDetail)];
+      if(!t)return;
+      openResultDetails(t.id);
+    }
   });
   $("shop-group-manage-open")?.addEventListener("click",openShopGroupManageDialog);
   $("shop-group-manage-close")?.addEventListener("click",()=>$("shop-group-manage-dialog")?.close());
