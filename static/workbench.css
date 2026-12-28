@@ -97,11 +97,13 @@ body[data-view="create"] #home-overview{display:block!important}body[data-view="
 .shop-search-input{flex:0 1 210px;min-width:150px;height:32px;padding:0 10px;border:1px solid #cfdceb;border-radius:8px;background:#fff;color:#1f314d;font-size:12px;outline:none}
 .shop-search-input:focus{border-color:#245ed1;box-shadow:0 0 0 2px rgba(36,94,209,.12)}
 .shop-select-clear{color:#b42318!important;margin-right:4px}
-.shop-select-row{grid-template-columns:18px minmax(110px,1fr) auto 76px 140px 30px!important}
+.shop-select-row{grid-template-columns:18px minmax(110px,1fr) auto 76px 140px 30px!important;align-items:center}
 .shop-select-row.is-pinned{background:linear-gradient(90deg,#fffdf6 0%,#fff 45%);border-color:#f0d6a4!important}
-.shop-select-main{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
-.shop-group-tags{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px}
-.shop-group-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;background:#eaf8f2;border:1px solid #bde5d4;color:#0f6f4a;font-size:10.5px;font-weight:650;white-space:nowrap}
+.shop-chip .shop-select-main,.shop-select-main{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.shop-chip .shop-select-name{display:inline;overflow-wrap:anywhere}
+.shop-chip .shop-group-tags,.shop-group-tags{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px}
+.shop-chip .shop-group-badge,.shop-group-badge{display:inline-flex;align-items:center;width:auto;padding:1px 8px;border-radius:999px;background:#eaf8f2;border:1px solid #bde5d4;color:#0f6f4a;font-size:10.5px;font-weight:650;white-space:nowrap}
+.shop-chip .shop-select-site,.shop-chip .shop-select-state{display:inline-flex;align-items:center;white-space:nowrap}
 .shop-pin-btn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:1px solid transparent;border-radius:7px;background:transparent;color:#a8b5c8;font-size:15px;line-height:1;cursor:pointer;transition:all .14s ease}
 .shop-pin-btn:hover{background:#fff6e5;border-color:#f2d199;color:#d97706}
 .shop-pin-btn.is-pinned{color:#e08a00;background:#fff7e6;border-color:#f5d59c}
@@ -115,7 +117,7 @@ body[data-view="create"] #home-overview{display:block!important}body[data-view="
 .shop-batch-count{font-size:12px;font-weight:750;color:#1d428e;margin-right:4px}
 .shop-batch-bar input{min-width:190px;height:32px;padding:0 10px;border:1px solid #c5d6f2;border-radius:8px;background:#fff;font-size:12px;color:#1b2e4c}
 .shop-config-check{width:15px;height:15px;margin:0;cursor:pointer}
-@media(max-width:780px){.shop-filter-bar{padding:9px 10px}.shop-search-input{flex:1 1 100%;min-width:0}.shop-select-row{grid-template-columns:18px minmax(80px,1fr) 64px 28px!important;gap:6px}.shop-select-row .shop-group-tags{grid-column:2/-1}.shop-select-row .shop-select-state{grid-column:2/-1;justify-self:start}}
+@media(max-width:780px){.shop-filter-bar{padding:9px 10px}.shop-search-input{flex:1 1 100%;min-width:0}.shop-select-row{grid-template-columns:20px auto minmax(0,1fr) 30px!important;gap:6px 8px;padding:11px 12px;align-items:center}.shop-select-row input[type="checkbox"]{grid-column:1;grid-row:1;margin:0;align-self:center}.shop-select-row .shop-select-main{grid-column:2/4;grid-row:1;min-width:0}.shop-select-row .shop-select-name{font-size:13.5px;font-weight:700;color:#1a2b46;line-height:1.35}.shop-select-row .shop-pin-btn{grid-column:4;grid-row:1;justify-self:end;align-self:center;width:28px;height:28px}.shop-select-row .shop-select-site{grid-column:2;grid-row:2;display:inline-flex;align-items:center;white-space:nowrap;padding:2px 7px;border-radius:6px;background:#f1f5fb;color:#475975;font-size:11px;font-weight:600}.shop-select-row .shop-select-state{grid-column:3/-1;grid-row:2;justify-self:start;white-space:normal;font-size:11.5px;color:#6c7d96}.shop-select-row .shop-group-tags{grid-column:2/-1;grid-row:3;display:flex;flex-wrap:wrap;gap:5px}.shop-select-row .shop-group-tags:empty{display:none}}
 .shop-cat-cell{display:flex;flex-wrap:wrap;gap:4px}
 .shop-cat-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;background:#edf3ff;border:1px solid #d2e1fb;color:#244c9a;font-size:11px;font-weight:650}
 .shop-cat-picker-wrap{grid-column:1/-1;display:grid;gap:7px;padding:10px 12px;border-radius:9px;background:#fff;border:1px solid #d7e0ec}
