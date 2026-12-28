@@ -256,7 +256,7 @@
     return false;
   }
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1416";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1520";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -461,6 +461,96 @@
       if(addBtn)addBtn.disabled=false;
       if(remBtn)remBtn.disabled=false;
       updateShopConfigBatchBar();
+    }
+  }
+  let manageGroupMode={type:"",group:""};
+  let manageGroupBusy=false;
+  function renderShopGroupManageList(){
+    const box=$("shop-group-manage-list"),fb=$("shop-group-manage-feedback");
+    if(!box)return;
+    const summary=collectShopGroupsSummary();
+    if(fb&&!manageGroupBusy)fb.textContent="";
+    if(!summary.groups.length){
+      manageGroupMode={type:"",group:""};
+      box.innerHTML='<div class="shop-group-manage-empty">暂无常用分组。在店铺列表勾选店铺后可批量加入分组，或在编辑店铺时添加。</div>';
+      return;
+    }
+    box.innerHTML=summary.groups.map(item=>{
+      const g=item.name,cnt=item.count;
+      if(manageGroupMode.type==="rename"&&manageGroupMode.group===g){
+        return '<div class="shop-group-manage-row"><form class="shop-group-rename-form" data-rename-group-form="'+esc(g)+'"><input type="text" class="shop-group-rename-input" maxlength="30" value="'+esc(g)+'" placeholder="输入新分组名" aria-label="新分组名"><div class="shop-group-manage-actions"><button type="submit" class="small-primary"'+(manageGroupBusy?' disabled':'')+'>保存</button><button type="button" class="small-plain" data-group-cancel="1"'+(manageGroupBusy?' disabled':'')+'>取消</button></div></form></div>';
+      }
+      if(manageGroupMode.type==="delete"&&manageGroupMode.group===g){
+        return '<div class="shop-group-manage-row is-confirm-delete"><span class="shop-group-delete-warn">仅删除分组「'+esc(g)+'」，保留组内 '+cnt+' 家店铺？</span><div class="shop-group-manage-actions"><button type="button" class="danger-button" data-group-delete-confirm="'+esc(g)+'"'+(manageGroupBusy?' disabled':'')+'>确认删除</button><button type="button" class="small-plain" data-group-cancel="1"'+(manageGroupBusy?' disabled':'')+'>取消</button></div></div>';
+      }
+      return '<div class="shop-group-manage-row"><div class="shop-group-manage-info"><span class="shop-group-badge">'+esc(g)+'</span><span class="shop-group-manage-count">'+cnt+' 家店铺</span></div><div class="shop-group-manage-actions"><button type="button" class="small-plain" data-group-rename-start="'+esc(g)+'"'+(manageGroupBusy?' disabled':'')+'>改名</button><button type="button" class="danger-button" data-group-delete-start="'+esc(g)+'"'+(manageGroupBusy?' disabled':'')+'>删除分组</button></div></div>';
+    }).join("");
+    if(manageGroupMode.type==="rename"){
+      const inp=box.querySelector(".shop-group-rename-input");
+      if(inp){inp.focus();inp.select()}
+    }
+  }
+  function openShopGroupManageDialog(){
+    const dialog=$("shop-group-manage-dialog");if(!dialog)return;
+    manageGroupMode={type:"",group:""};
+    manageGroupBusy=false;
+    renderShopGroupManageList();
+    if(!dialog.open)dialog.showModal();
+  }
+  async function renameShopGroup(oldName,newNameRaw){
+    const oldG=String(oldName||"").trim(),newG=String(newNameRaw||"").trim().slice(0,30);
+    const fb=$("shop-group-manage-feedback");
+    if(!newG){if(fb)fb.textContent="新分组名不能为空";return}
+    if(newG===oldG){manageGroupMode={type:"",group:""};renderShopGroupManageList();return}
+    const memberIds=shops.filter(s=>normalizeShopGroups(s.shop_groups).includes(oldG)).map(s=>String(s.id));
+    if(!memberIds.length){manageGroupMode={type:"",group:""};renderShopGroupManageList();return}
+    const mergedIntoExisting=collectShopGroupsSummary().groups.some(x=>x.name===newG);
+    manageGroupBusy=true;
+    if(fb)fb.textContent="正在更新分组名…";
+    renderShopGroupManageList();
+    try{
+      for(let i=0;i<memberIds.length;i+=200){
+        const chunk=memberIds.slice(i,i+200);
+        await request("/v1/shops/batch-groups",{method:"POST",body:JSON.stringify({shop_ids:chunk,group_name:newG,action:"add"})});
+      }
+      await request("/v1/shops/batch-groups",{method:"POST",body:JSON.stringify({shop_ids:[],group_name:oldG,action:"delete_group"})});
+      if(dispatchShopGroupFilter===oldG)dispatchShopGroupFilter=newG;
+      if(configShopGroupFilter===oldG)configShopGroupFilter=newG;
+      manageGroupMode={type:"",group:""};
+      lastShopConfigHtml="";
+      await refresh();
+      if(fb)fb.textContent="";
+      showToast(mergedIntoExisting?"已将分组「"+oldG+"」合并到「"+newG+"」（"+memberIds.length+" 家店铺）":"已将分组「"+oldG+"」改名为「"+newG+"」（"+memberIds.length+" 家店铺）");
+    }catch(error){
+      if(fb)fb.textContent=error.message||"修改分组名失败";
+      showToast(error.message||"修改分组名失败");
+    }finally{
+      manageGroupBusy=false;
+      renderShopGroupManageList();
+    }
+  }
+  async function deleteShopGroupKeepShops(groupName){
+    const target=String(groupName||"").trim();
+    const fb=$("shop-group-manage-feedback");
+    if(!target)return;
+    manageGroupBusy=true;
+    if(fb)fb.textContent="正在删除分组标签…";
+    renderShopGroupManageList();
+    try{
+      const res=await request("/v1/shops/batch-groups",{method:"POST",body:JSON.stringify({shop_ids:[],group_name:target,action:"delete_group"})});
+      if(dispatchShopGroupFilter===target)dispatchShopGroupFilter="__all__";
+      if(configShopGroupFilter===target)configShopGroupFilter="__all__";
+      manageGroupMode={type:"",group:""};
+      lastShopConfigHtml="";
+      await refresh();
+      if(fb)fb.textContent="";
+      showToast("已删除分组「"+target+"」，组内 "+(res.affected||0)+" 家店铺已全部保留");
+    }catch(error){
+      if(fb)fb.textContent=error.message||"删除分组失败";
+      showToast(error.message||"删除分组失败");
+    }finally{
+      manageGroupBusy=false;
+      renderShopGroupManageList();
     }
   }
   function renderShopCategoryPicker(selectedList){
@@ -1688,6 +1778,35 @@
     configCheckedShopIds.clear();
     lastShopConfigHtml="";
     renderShopConfig();
+  });
+  $("shop-group-manage-open")?.addEventListener("click",openShopGroupManageDialog);
+  $("shop-group-manage-close")?.addEventListener("click",()=>$("shop-group-manage-dialog")?.close());
+  $("shop-group-manage-done")?.addEventListener("click",()=>$("shop-group-manage-dialog")?.close());
+  $("shop-group-manage-list")?.addEventListener("click",event=>{
+    if(manageGroupBusy)return;
+    const renameBtn=event.target.closest("[data-group-rename-start]");
+    if(renameBtn){manageGroupMode={type:"rename",group:renameBtn.dataset.groupRenameStart||""};renderShopGroupManageList();return}
+    const delStart=event.target.closest("[data-group-delete-start]");
+    if(delStart){manageGroupMode={type:"delete",group:delStart.dataset.groupDeleteStart||""};renderShopGroupManageList();return}
+    const delConfirm=event.target.closest("[data-group-delete-confirm]");
+    if(delConfirm){deleteShopGroupKeepShops(delConfirm.dataset.groupDeleteConfirm||"");return}
+    if(event.target.closest("[data-group-cancel]")){manageGroupMode={type:"",group:""};renderShopGroupManageList()}
+  });
+  $("shop-group-manage-list")?.addEventListener("submit",event=>{
+    const form=event.target.closest("[data-rename-group-form]");
+    if(!form)return;
+    event.preventDefault();
+    if(manageGroupBusy)return;
+    const inp=form.querySelector(".shop-group-rename-input");
+    renameShopGroup(form.dataset.renameGroupForm||"",inp?.value||"");
+  });
+  $("shop-group-manage-list")?.addEventListener("keydown",event=>{
+    if(event.key==="Escape"&&manageGroupMode.type){
+      event.preventDefault();
+      event.stopPropagation();
+      manageGroupMode={type:"",group:""};
+      renderShopGroupManageList();
+    }
   });
   function addNewEditorGroup(){
     const inp=$("shop-group-new-input");if(!inp)return;
