@@ -256,7 +256,7 @@
     return false;
   }
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1525";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1618";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -617,10 +617,10 @@
       const cand=msg.match(/竞价候选文件\s*(\d+)\s*个[；;]?\s*退出候选\s*(\d+)\s*个/);
       const lock24=msg.match(/暂不可退出[^\d]*(\d+)\s*个/);
       const items=[];
-      const itemRe=/(\d{6,})\s*[：:]\s*([^；;\n]+)/g;
+      const itemRe=/(\d{6,})(?:\s*\[([^\]\n]+)\])?\s*[：:]\s*([^；;\n]+)/g;
       let m;
       while((m=itemRe.exec(msg))!==null){
-        const id=m[1], raw=m[2].trim();
+        const id=m[1], sku=String(m[2]||"").trim(), raw=m[3].trim();
         let badge="已处理", tone="info", detail=raw;
         const paren=raw.match(/^([^（(]+)[（(]([^）)]+)[）)]$/);
         if(/^失败/.test(raw)){badge="失败";tone="err";detail=raw.replace(/^失败[：:]?\s*/,"")}
@@ -628,7 +628,7 @@
         else if(/^已退出/.test(raw)){badge="已退出";tone="ok";detail=paren?paren[2]:"退出成功"}
         else if(/未低于|销售额|跳过/.test(raw)){badge="已跳过";tone="muted";detail=raw}
         else if(paren){badge=paren[1].trim();detail=paren[2].trim()}
-        items.push({id,badge,tone,detail});
+        items.push({id,sku,badge,tone,detail});
       }
       if(bidOk||cand||items.length){
         out.structured=true;
@@ -648,12 +648,20 @@
         if(errN>0)out.pills.push({text:"异常 "+errN,tone:"err"});
         if(!out.pills.length&&cand)out.pills.push({text:"候选文件 "+cand[1]+" 个",tone:"info"});
         if(items.length){
+          const hasSku=items.some(x=>x.sku);
+          const allSkus=Array.from(new Set(items.map(x=>x.sku).filter(Boolean)));
           out.table={
             title:"低利润规格退出明细（共 "+items.length+" 条）",
+            filterPlaceholder:hasSku?"筛选规格 ID / SKU…":"筛选规格 ID…",
             copyLabel:"复制全部规格 ID",
             copyText:items.map(x=>x.id).join("\n"),
-            headers:["#","规格 ID（点按复制）","结果","说明"],
-            rows:items.map((x,i)=>[String(i+1),{code:x.id},{pill:x.badge,tone:x.tone},x.detail]),
+            extraCopyLabel:allSkus.length?"复制全部 SKU":"",
+            extraCopyText:allSkus.join("\n"),
+            headers:hasSku?["#","规格 ID（点按复制）","SKU（点按复制）","结果","说明"]:["#","规格 ID（点按复制）","结果","说明"],
+            rows:items.map((x,i)=>hasSku
+              ?[String(i+1),{code:x.id},x.sku?{code:x.sku}:"—",{pill:x.badge,tone:x.tone},x.detail]
+              :[String(i+1),{code:x.id},{pill:x.badge,tone:x.tone},x.detail]
+            ),
           };
         }
         return out;
@@ -955,8 +963,9 @@
     const placeholder=t.filterPlaceholder||"筛选 SKU…";
     const searchHtml=t.rows.length>10?'<input class="result-filter-input" type="search" data-result-filter value="'+esc(filterText)+'" placeholder="'+esc(placeholder)+'">':"";
     const copyAllBtn=tsvAll?'<button class="result-mini-btn result-mini-btn-primary" type="button" data-copy-text="'+esc(tsvAll)+'" data-copy-kind="table">复制全部结果（可粘 Excel）</button>':"";
+    const copyExtraBtn=(!q&&t.extraCopyLabel&&t.extraCopyText)?'<button class="result-mini-btn" type="button" data-copy-text="'+esc(t.extraCopyText)+'">'+esc(t.extraCopyLabel)+'</button>':"";
     const copyIdBtn=effectiveCopy?'<button class="result-mini-btn" type="button" data-copy-text="'+esc(effectiveCopy)+'">'+esc(q?"复制筛选结果 ID/SKU":(t.copyLabel||"一键复制"))+'</button>':"";
-    return '<section class="result-section"><div class="result-section-head"><h3>'+esc(t.title)+(q?'（筛选命中 '+visibleRows.length+' 条）':'')+'</h3><div class="result-section-tools">'+searchHtml+copyAllBtn+copyIdBtn+'</div></div><div class="result-table-wrap"><table class="result-table"><thead>'+headHtml+'</thead><tbody>'+bodyHtml+'</tbody></table></div></section>';
+    return '<section class="result-section"><div class="result-section-head"><h3>'+esc(t.title)+(q?'（筛选命中 '+visibleRows.length+' 条）':'')+'</h3><div class="result-section-tools">'+searchHtml+copyAllBtn+copyExtraBtn+copyIdBtn+'</div></div><div class="result-table-wrap"><table class="result-table"><thead>'+headHtml+'</thead><tbody>'+bodyHtml+'</tbody></table></div></section>';
   }
   function renderRichResultBody(task,activeTabKey="",filterText=""){
     const parsed=parseTaskResult(task), parts=[];
