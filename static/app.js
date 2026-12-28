@@ -256,7 +256,7 @@
     return false;
   }
   function setupWorkbench(){
-    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1618";document.head.append(stylesheet);
+    const stylesheet=document.createElement("link");stylesheet.rel="stylesheet";stylesheet.href="static/workbench.css?v=20261228-1735";document.head.append(stylesheet);
     if(IS_CLOUD_MODE){
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
@@ -615,7 +615,7 @@
     if(type==="shopee_bid_adjustment"){
       const bidOk=msg.match(/竞价提名结果[：:]\s*成功\s*(\d+)\s*个[，,]?\s*失败\s*(\d+)\s*个/);
       const cand=msg.match(/竞价候选文件\s*(\d+)\s*个[；;]?\s*退出候选\s*(\d+)\s*个/);
-      const lock24=msg.match(/暂不可退出[^\d]*(\d+)\s*个/);
+      const lock24=msg.match(/暂不可退出[^：:\n]*[：:]\s*(\d+)\s*个/);
       const items=[];
       const itemRe=/(\d{6,})(?:\s*\[([^\]\n]+)\])?\s*[：:]\s*([^；;\n]+)/g;
       let m;
@@ -625,7 +625,7 @@
         const paren=raw.match(/^([^（(]+)[（(]([^）)]+)[）)]$/);
         if(/^失败/.test(raw)){badge="失败";tone="err";detail=raw.replace(/^失败[：:]?\s*/,"")}
         else if(/暂不可退出|24\s*小时/.test(raw)){badge="暂不可退出";tone="warn";detail=paren?paren[2]:raw}
-        else if(/^已退出/.test(raw)){badge="已退出";tone="ok";detail=paren?paren[2]:"退出成功"}
+        else if(/^已退出|已按.*退出/.test(raw)){badge="已退出";tone="ok";detail=paren?paren[2]:raw}
         else if(/未低于|销售额|跳过/.test(raw)){badge="已跳过";tone="muted";detail=raw}
         else if(paren){badge=paren[1].trim();detail=paren[2].trim()}
         items.push({id,sku,badge,tone,detail});
@@ -638,7 +638,7 @@
         const warnN=items.filter(x=>x.tone==="warn").length+(lock24&&!items.some(x=>x.tone==="warn")?Number(lock24[1]):0);
         if(bidOk)out.kpis.push({label:"竞价提名成功",value:okN,tone:okN>0?"ok":""},{label:"提名失败",value:failN,tone:failN>0?"err":""});
         else if(cand)out.kpis.push({label:"竞价候选文件",value:cand[1]+" 个",tone:Number(cand[1])>0?"info":""});
-        out.kpis.push({label:"已退出低利润",value:items.length?exitedN:(cand?Number(cand[2]):0),tone:exitedN>0?"info":""});
+        out.kpis.push({label:"已退出低利润",value:exitedN,tone:exitedN>0?"info":""});
         if(errN>0||warnN>0)out.kpis.push({label:errN>0?"退出失败":"暂不可退出",value:errN>0?errN:warnN,tone:errN>0?"err":"warn"});
         else out.kpis.push({label:"退出异常",value:0,tone:"ok"});
         if(bidOk)out.pills.push({text:"提名成功 "+okN,tone:okN>0?"ok":""});
@@ -663,6 +663,8 @@
               :[String(i+1),{code:x.id},{pill:x.badge,tone:x.tone},x.detail]
             ),
           };
+        }else if(warnN>0){
+          out.callout={tone:"warn",text:"本轮有 "+warnN+" 个低利润候选规格受 Shopee 24 小时限制暂不可退出，实际退出 0 个（新版执行端将同步列出暂不可退出规格的 Variation ID 与 SKU）。"};
         }
         return out;
       }
