@@ -1128,23 +1128,23 @@
         if(stillLowItems.length){
           const uniqPids=Array.from(new Set(stillLowItems.map(x=>x.product_id).filter(v=>v&&v!=="—")));
           const uniqSkus=Array.from(new Set(stillLowItems.map(x=>x.sku).filter(v=>v&&v!=="—")));
-          out.tables.push({
-            title:"回填（99折兜底）后仍低毛利 SKU（共 "+stillLowItems.length+" 条 · 建议核查调原价或移除）",
-            headers:["#","活动 ID","商品 ID（点按复制）","SKU（点按复制）","原价 → 促销价","当前毛利率"],
+          out.table={
+            title:"回填（99折兜底）后仍低毛利明细（共 "+stillLowItems.length+" 个 SKU"+(uniqPids.length?" · 涉及 "+uniqPids.length+" 个商品":"")+" · 建议调原价或移除）",
+            headers:["#","商品 ID（点按复制）","SKU（点按复制）","原价 → 促销价","当前毛利率","活动 ID（点按复制）"],
             rows:stillLowItems.map((it,idx)=>[
-              idx+1,
-              it.activity_id&&it.activity_id!=="—"?{code:it.activity_id}:"—",
+              String(idx+1),
               it.product_id&&it.product_id!=="—"?{code:it.product_id}:"—",
               it.sku&&it.sku!=="—"?{code:it.sku}:"—",
               (it.orig_price||"—")+" → "+(it.promo_price||"—"),
               {pill:it.margin,tone:/^-/.test(it.margin)?"err":"warn"},
+              it.activity_id&&it.activity_id!=="—"?{code:it.activity_id}:"—",
             ]),
             copyText:uniqPids.join("\n"),
             copyLabel:"复制全部商品 ID",
             extraCopyText:uniqSkus.join("\n"),
             extraCopyLabel:"复制全部 SKU",
             filterPlaceholder:"筛选商品 ID / SKU / 活动 ID…",
-          });
+          };
         }
         if(out.checklist.some(c=>c.tone==="err"))out.pills.push({text:"有异常项",tone:"err"});
         return out;
