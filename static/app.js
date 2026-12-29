@@ -1087,22 +1087,65 @@
       }
     }
     if(type==="shop_discount_check"){
-      const valid=msg.match(/当前有效折扣活动(?:已达)?\s*(\d+)(?:\/(\d+))?\s*条/);
-      const fixed=msg.match(/(?:已)?修复自动延续\s*(\d+)\s*条/);
-      const created=msg.match(/新建活动\s*(\d+)\s*条/);
-      const copied=msg.match(/复制补齐\s*(\d+)\s*条/);
-      if(valid||fixed||created||copied){
+      const [summaryLine,...detailLines]=msg.split(/\r?\n/);
+      const valid=summaryLine.match(/当前有效折扣活动(?:已达)?\s*(\d+)(?:\/(\d+))?\s*条/);
+      const fixed=summaryLine.match(/(?:已)?修复自动延续\s*(\d+)\s*条/);
+      const created=summaryLine.match(/新建活动\s*(\d+)\s*条/);
+      const copied=summaryLine.match(/复制补齐\s*(\d+)\s*条/);
+      const stillLowItems=[];
+      for(const ln of detailLines){
+        const m=ln.match(/^\-\s*活动=([^|]+)\|\s*商品ID=([^|]+)\|\s*SKU=([^|]+)\|\s*原价=([^|]+)\|\s*促销价=([^|]+)\|\s*毛利=(.+)$/);
+        if(m){
+          stillLowItems.push({
+            activity_id:m[1].trim(),
+            product_id:m[2].trim(),
+            sku:m[3].trim(),
+            orig_price:m[4].trim(),
+            promo_price:m[5].trim(),
+            margin:m[6].trim(),
+          });
+        }
+      }
+      const stillLowCountMatch=summaryLine.match(/另有\s*(\d+)\s*个\s*SKU\s*回填（99折兜底）后仍低于/);
+      const stillLowCount=stillLowItems.length||(stillLowCountMatch?Number(stillLowCountMatch[1]):0);
+      if(valid||fixed||created||copied||stillLowCount){
         out.structured=true;
         if(valid)out.kpis.push({label:"有效折扣 (<700)",value:valid[2]?valid[1]+" / "+valid[2]:valid[1]+" 条",tone:valid[2]&&Number(valid[1])<Number(valid[2])?"warn":"ok"});
         out.kpis.push({label:"修复自动延续",value:(fixed?fixed[1]:"0")+" 条",tone:fixed?"info":""});
-        out.kpis.push({label:"新建活动",value:(created?created[1]:"0")+" 条",tone:created?"ok":""});
+        if(stillLowCount){
+          out.kpis.push({label:"回填后仍低毛利",value:stillLowCount+" 个 SKU",tone:"warn"});
+        }else{
+          out.kpis.push({label:"新建活动",value:(created?created[1]:"0")+" 条",tone:created?"ok":""});
+        }
         out.kpis.push({label:"复制补齐",value:(copied?copied[1]:"0")+" 条",tone:copied?"ok":""});
         if(valid)out.pills.push({text:"有效活动 "+valid[1]+" 条",tone:valid[2]&&Number(valid[1])<Number(valid[2])?"warn":"ok"});
+        if(stillLowCount)out.pills.push({text:"仍低毛利 "+stillLowCount,tone:"warn"});
         if(fixed)out.pills.push({text:"修复续期 "+fixed[1],tone:"info"});
         if(created)out.pills.push({text:"新建 "+created[1],tone:"ok"});
         if(copied)out.pills.push({text:"复制 "+copied[1],tone:"ok"});
-        const segs=msg.split(/[；;。]+/).map(s=>s.trim()).filter(Boolean);
-        out.checklist=segs.map(text=>({text,tone:/失败|异常|未找到|不足/.test(text)?"err":/跳过|提示/.test(text)?"warn":"ok"}));
+        const segs=summaryLine.split(/[；;。]+/).map(s=>s.trim()).filter(Boolean);
+        out.checklist=segs.map(text=>({text,tone:/失败|异常|未找到|不足/.test(text)?"err":/跳过|提示|仍低于|未匹配|移除/.test(text)?"warn":"ok"}));
+        if(stillLowItems.length){
+          const uniqPids=Array.from(new Set(stillLowItems.map(x=>x.product_id).filter(v=>v&&v!=="—")));
+          const uniqSkus=Array.from(new Set(stillLowItems.map(x=>x.sku).filter(v=>v&&v!=="—")));
+          out.tables.push({
+            title:"回填（99折兜底）后仍低毛利 SKU（共 "+stillLowItems.length+" 条 · 建议核查调原价或移除）",
+            headers:["#","活动 ID","商品 ID（点按复制）","SKU（点按复制）","原价 → 促销价","当前毛利率"],
+            rows:stillLowItems.map((it,idx)=>[
+              idx+1,
+              it.activity_id&&it.activity_id!=="—"?{code:it.activity_id}:"—",
+              it.product_id&&it.product_id!=="—"?{code:it.product_id}:"—",
+              it.sku&&it.sku!=="—"?{code:it.sku}:"—",
+              (it.orig_price||"—")+" → "+(it.promo_price||"—"),
+              {pill:it.margin,tone:/^-/.test(it.margin)?"err":"warn"},
+            ]),
+            copyText:uniqPids.join("\n"),
+            copyLabel:"复制全部商品 ID",
+            extraCopyText:uniqSkus.join("\n"),
+            extraCopyLabel:"复制全部 SKU",
+            filterPlaceholder:"筛选商品 ID / SKU / 活动 ID…",
+          });
+        }
         if(out.checklist.some(c=>c.tone==="err"))out.pills.push({text:"有异常项",tone:"err"});
         return out;
       }
