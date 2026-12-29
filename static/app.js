@@ -4,9 +4,9 @@
   const esc=value=>String(value??"").replace(/[&<>"']/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[char]));
   const shopeeSites=["菲律宾","马来西亚","印度尼西亚","泰国","越南"];
   const siteSelect=$("shop-site");shopeeSites.forEach(site=>{if(!Array.from(siteSelect.options).some(option=>option.value===site)){siteSelect.add(new Option(site,site))}});
-  const CLOUD_URL="https://jhoawxwnwcznlykqjavt.supabase.co", CLOUD_KEY="sb_publishable_bTzehajOFCv0T9_aDezlVQ_R1Hy3jih", CLOUD_SESSION_KEY="ops_cloud_session_v1";
+  const CLOUD_URL="https://jhoawxwnwcznlykqjavt.supabase.co", CLOUD_KEY="sb_publishable_bTzehajOFCv0T9_aDezlVQ_R1Hy3jih", CLOUD_SESSION_KEY="ops_cloud_session_v1", CLOUD_LAST_EMAIL_KEY="ops_cloud_last_email_v1";
   const IS_CLOUD_MODE=!["127.0.0.1","localhost"].includes(location.hostname)||new URLSearchParams(location.search).get("cloud")==="1";
-  let cloudWs=null, cloudWsHeartbeat=null, cloudWsRetry=null, cloudWsBackoff=1500;
+  let cloudWs=null, cloudWsHeartbeat=null, cloudWsRetry=null, cloudWsBackoff=1500, cloudRefreshPromise=null, cloudResumeTimer=null;
   function cloudLoadSession(){
     for(const store of [localStorage,sessionStorage]){
       try{const raw=store.getItem(CLOUD_SESSION_KEY);if(raw){const parsed=JSON.parse(raw);if(parsed&&parsed.access_token&&parsed.refresh_token)return parsed}}catch{}
@@ -16,53 +16,136 @@
   function cloudSaveSession(session,remember){
     try{localStorage.removeItem(CLOUD_SESSION_KEY);sessionStorage.removeItem(CLOUD_SESSION_KEY)}catch{}
     if(!session)return;
-    const target=remember?localStorage:sessionStorage;
-    try{target.setItem(CLOUD_SESSION_KEY,JSON.stringify({...session,remembered:Boolean(remember)}))}catch{}
+    const payload=JSON.stringify({...session,remembered:Boolean(remember)});
+    if(session.email){try{localStorage.setItem(CLOUD_LAST_EMAIL_KEY,String(session.email))}catch{}}
+    const stores=remember?[localStorage,sessionStorage]:[sessionStorage];
+    for(const store of stores){
+      try{store.setItem(CLOUD_SESSION_KEY,payload);return}catch{}
+    }
   }
-  async function cloudFetch(apiPath,method="GET",payload=null,token=null){
+  function cloudIsTransientNetworkError(err){
+    if(!err)return false;
+    if(err.isNetworkError)return true;
+    const name=String(err.name||""), msg=String(err.message||err||"");
+    return name==="AbortError"||name==="TypeError"||/load failed|failed to fetch|networkerror|network request failed|connection.*lost|timeout|timed out|aborted|the internet connection appears to be offline/i.test(msg);
+  }
+  async function cloudFetch(apiPath,method="GET",payload=null,token=null,opts={}){
+    const maxAttempts=Math.max(1,Number(opts.retries??3));
+    const timeoutMs=Math.max(3000,Number(opts.timeoutMs??18000));
     const headers={"apikey":CLOUD_KEY,"Accept":"application/json"};
     if(payload!==null)headers["Content-Type"]="application/json";
     if(token)headers["Authorization"]="Bearer "+token;
-    const response=await fetch(CLOUD_URL+apiPath,{method,headers,body:payload===null?undefined:JSON.stringify(payload),cache:"no-store"});
-    const text=await response.text();
-    let data=null;
-    try{data=text?JSON.parse(text):null}catch{data={message:text}}
-    if(!response.ok){
-      const msg=(data&&(data.msg||data.message||data.error_description||data.error))||("请求失败（HTTP "+response.status+"）");
-      throw new Error(String(msg));
+    const bodyStr=payload===null?undefined:JSON.stringify(payload);
+    let lastError=null;
+    for(let attempt=1;attempt<=maxAttempts;attempt++){
+      const controller=typeof AbortController==="function"?new AbortController():null;
+      const timer=controller?setTimeout(()=>{try{controller.abort()}catch{}},timeoutMs):null;
+      try{
+        const response=await fetch(CLOUD_URL+apiPath,{method,headers,body:bodyStr,cache:"no-store",signal:controller?controller.signal:undefined});
+        if(timer)clearTimeout(timer);
+        const text=await response.text();
+        let data=null;
+        try{data=text?JSON.parse(text):null}catch{data={message:text}}
+        if(!response.ok){
+          const rawMsg=(data&&(data.msg||data.message||data.error_description||data.error))||("请求失败（HTTP "+response.status+"）");
+          const msg=String(rawMsg);
+          const isGatewayRetryable=[408,429,502,503,504].includes(response.status);
+          if(isGatewayRetryable&&attempt<maxAttempts){
+            await new Promise(r=>setTimeout(r,attempt*700));
+            continue;
+          }
+          const err=new Error(isGatewayRetryable?"云端服务暂时繁忙或网络波动，请稍候重试":msg);
+          err.status=response.status;
+          err.rawMessage=msg;
+          err.isNetworkError=isGatewayRetryable;
+          err.isAuthError=response.status===401||response.status===403||(response.status===400&&/invalid_grant|invalid refresh token|refresh_token|jwt|token.*expired|session.*not.*found/i.test(msg));
+          throw err;
+        }
+        return data;
+      }catch(error){
+        if(timer)clearTimeout(timer);
+        if(error&&typeof error.status==="number"&&!error.isNetworkError){
+          throw error;
+        }
+        lastError=error;
+        if(attempt<maxAttempts){
+          await new Promise(r=>setTimeout(r,attempt===1?600:1400));
+          continue;
+        }
+      }
     }
-    return data;
+    const isTimeout=String(lastError?.name||"")==="AbortError";
+    const netErr=new Error(isTimeout?"连接云端超时，请检查手机 5G/Wi-Fi 网络后重试":"网络连接波动（云端暂时无法连通），请检查 5G/Wi-Fi 后重试");
+    netErr.status=0;
+    netErr.isNetworkError=true;
+    netErr.isAuthError=false;
+    netErr.cause=lastError;
+    throw netErr;
   }
   async function cloudCheckOperatorRole(userId,accessToken){
     const rows=await cloudFetch("/rest/v1/ops_profiles?select=role&user_id=eq."+encodeURIComponent(userId)+"&limit=1","GET",null,accessToken);
     if(!Array.isArray(rows)||!rows.length)throw new Error("账号尚未配置运营角色，请联系管理员授权");
     if(rows[0].role!=="operator")throw new Error("此账号不是运营账号");
   }
-  async function cloudEnsureSession(){
+  async function cloudEnsureSession(forceRefresh=false){
     const current=cloudLoadSession();
     if(!current)throw new Error("请先登录运营账号");
     const now=Date.now()/1000;
-    if(current.expires_at&&now<current.expires_at-120)return current;
+    if(!forceRefresh&&current.expires_at&&now<current.expires_at-120)return current;
+    if(cloudRefreshPromise)return cloudRefreshPromise;
+    cloudRefreshPromise=(async()=>{
+      const latest=cloudLoadSession();
+      if(!latest)throw new Error("请先登录运营账号");
+      const nowInner=Date.now()/1000;
+      if(!forceRefresh&&latest.expires_at&&nowInner<latest.expires_at-120)return latest;
+      try{
+        const refreshed=await cloudFetch("/auth/v1/token?grant_type=refresh_token","POST",{refresh_token:latest.refresh_token},null,{retries:3,timeoutMs:18000});
+        const next={
+          access_token:refreshed.access_token,
+          refresh_token:refreshed.refresh_token||latest.refresh_token,
+          expires_at:Math.floor(Date.now()/1000)+Number(refreshed.expires_in||3600),
+          email:(refreshed.user&&refreshed.user.email)||latest.email||"",
+          user_id:(refreshed.user&&refreshed.user.id)||latest.user_id||"",
+          remembered:Boolean(latest.remembered!==false),
+        };
+        cloudSaveSession(next,next.remembered);
+        return next;
+      }catch(error){
+        // Re-read storage in case another tab/window already rotated the refresh token
+        const reloaded=cloudLoadSession();
+        if(reloaded&&reloaded.refresh_token&&reloaded.refresh_token!==latest.refresh_token){
+          return reloaded;
+        }
+        if(error&&error.isAuthError){
+          cloudSaveSession(null,false);
+          const expiredErr=new Error("登录状态已过期，请先登录运营账号");
+          expiredErr.isAuthError=true;
+          throw expiredErr;
+        }
+        // Transient network error: NEVER wipe the saved refresh token!
+        if(!forceRefresh&&latest.expires_at&&Date.now()/1000<latest.expires_at-5){
+          return latest;
+        }
+        throw error;
+      }
+    })();
     try{
-      const refreshed=await cloudFetch("/auth/v1/token?grant_type=refresh_token","POST",{refresh_token:current.refresh_token});
-      const next={
-        access_token:refreshed.access_token,
-        refresh_token:refreshed.refresh_token||current.refresh_token,
-        expires_at:Math.floor(Date.now()/1000)+Number(refreshed.expires_in||3600),
-        email:(refreshed.user&&refreshed.user.email)||current.email||"",
-        user_id:(refreshed.user&&refreshed.user.id)||current.user_id||"",
-        remembered:Boolean(current.remembered),
-      };
-      cloudSaveSession(next,next.remembered);
-      return next;
-    }catch(error){
-      cloudSaveSession(null,false);
-      throw new Error("登录状态已过期，请先登录运营账号");
+      return await cloudRefreshPromise;
+    }finally{
+      cloudRefreshPromise=null;
     }
   }
   async function cloudRpc(name,params={}){
-    const session=await cloudEnsureSession();
-    return cloudFetch("/rest/v1/rpc/"+name,"POST",params,session.access_token);
+    let session=await cloudEnsureSession(false);
+    try{
+      return await cloudFetch("/rest/v1/rpc/"+name,"POST",params,session.access_token);
+    }catch(error){
+      if(error&&error.status===401){
+        session=await cloudEnsureSession(true);
+        return await cloudFetch("/rest/v1/rpc/"+name,"POST",params,session.access_token);
+      }
+      throw error;
+    }
   }
   async function cloudRequest(path,options={}){
     const url=new URL(path,"http://ops.local"), p=url.pathname, method=String(options.method||"GET").toUpperCase();
@@ -71,13 +154,22 @@
     if(p==="/v1/pet/event")return {ok:true};
     if(p==="/v1/pet/settings")return {settings:{enabled:false,sound_enabled:false,auto_hide:true,rules:{}},last_runs:{},task_types:[]};
     if(p==="/v1/auth/status"){
-      try{const s=await cloudEnsureSession();return {authenticated:true,email:s.email,remembered:Boolean(s.remembered)}}
-      catch{return {authenticated:false,email:"",remembered:true}}
+      const saved=cloudLoadSession();
+      if(!saved)return {authenticated:false,email:"",remembered:true};
+      try{
+        const s=await cloudEnsureSession(false);
+        return {authenticated:true,email:s.email,remembered:Boolean(s.remembered!==false)};
+      }catch(error){
+        if(cloudIsTransientNetworkError(error)){
+          return {authenticated:true,email:saved.email||"",remembered:Boolean(saved.remembered!==false),offline_degraded:true};
+        }
+        return {authenticated:false,email:"",remembered:true};
+      }
     }
     if(p==="/v1/auth/login"&&method==="POST"){
-      const auth=await cloudFetch("/auth/v1/token?grant_type=password","POST",{email:String(payload.email||"").trim(),password:String(payload.password||"")});
+      const auth=await cloudFetch("/auth/v1/token?grant_type=password","POST",{email:String(payload.email||"").trim(),password:String(payload.password||"")},null,{retries:3,timeoutMs:18000});
       await cloudCheckOperatorRole(auth.user.id,auth.access_token);
-      const remember=Boolean(payload.remember);
+      const remember=payload.remember!==false;
       const session={
         access_token:auth.access_token,
         refresh_token:auth.refresh_token,
@@ -104,8 +196,16 @@
       }
     }
     if(p==="/v1/product-categories"&&method==="GET"){
-      const session=await cloudEnsureSession();
-      const rows=await cloudFetch("/rest/v1/ops_product_categories?select=id,name,sku_prefix,created_at,updated_at&order=name.asc","GET",null,session.access_token);
+      let session=await cloudEnsureSession(false);
+      let rows;
+      try{
+        rows=await cloudFetch("/rest/v1/ops_product_categories?select=id,name,sku_prefix,created_at,updated_at&order=name.asc","GET",null,session.access_token);
+      }catch(error){
+        if(error&&error.status===401){
+          session=await cloudEnsureSession(true);
+          rows=await cloudFetch("/rest/v1/ops_product_categories?select=id,name,sku_prefix,created_at,updated_at&order=name.asc","GET",null,session.access_token);
+        }else throw error;
+      }
       return {product_categories:Array.isArray(rows)?rows:[]};
     }
     if(p==="/v1/batches/results"&&method==="GET"){
@@ -273,6 +373,11 @@
       document.body.classList.add("cloud-web-mode");
       if($("pet-open"))$("pet-open").hidden=true;
       if($("startup-toggle"))$("startup-toggle").hidden=true;
+      const loginHint=document.querySelector("#token-form > p");
+      if(loginHint)loginHint.textContent="请使用运营账号登录。建议在 Safari 中「添加到主屏幕」使用，登录状态比微信内置浏览器更持久稳定。";
+      const remSpan=document.querySelector("#remember-login")?.nextElementSibling;
+      if(remSpan)remSpan.textContent="记住登录状态（本浏览器持久保存，免频繁重登）";
+      try{const lastEmail=localStorage.getItem(CLOUD_LAST_EMAIL_KEY);if(lastEmail&&$("admin-email")&&!$("admin-email").value)$("admin-email").value=lastEmail}catch{}
     }
     const sidebar=document.querySelector(".sidebar"),foot=sidebar.querySelector(".sidebar-foot");sidebar.querySelectorAll(".side-link,.side-caption").forEach(node=>node.remove());
     const navigation='<nav class="workbench-nav" aria-label="主导航"><span class="nav-caption">工作空间</span><a class="side-link" data-view-link="home" href="#home-overview">工作台</a><a class="side-link" data-view-link="create" href="#dispatch">新建任务</a><a class="side-link" data-view-link="history" href="#tasks">任务记录</a><span class="nav-caption nav-caption-secondary">管理</span><a class="side-link" data-view-link="shops" href="#shop-config">配置</a><a class="side-link" data-view-link="admin-alerts" href="#admin-alerts" id="nav-admin-alerts" hidden>全员异常<span class="admin-alert-badge" id="nav-admin-alerts-badge" hidden>0</span></a></nav>';
@@ -1780,9 +1885,21 @@
   }
   async function loadStartupStatus(){const button=$("startup-toggle");if(!button)return;try{const data=await request("/v1/app/startup");if(!data.supported){button.hidden=true;return}const enabled=Boolean(data.enabled);button.hidden=false;button.setAttribute("aria-pressed",String(enabled));button.textContent=enabled?"开机自启：已开启":"开机自启：未开启"}catch{}}
   $("startup-toggle")?.addEventListener("click",async()=>{const button=$("startup-toggle");if(!button)return;const next=button.getAttribute("aria-pressed")!=="true";button.disabled=true;try{const data=await request("/v1/app/startup",{method:"POST",body:JSON.stringify({enabled:next})});const enabled=Boolean(data.enabled);button.setAttribute("aria-pressed",String(enabled));button.textContent=enabled?"开机自启：已开启":"开机自启：未开启";showToast(enabled?"已开启运营面板开机自动启动":"已关闭运营面板开机自动启动")}catch(error){showToast("设置开机自启失败："+error.message)}finally{button.disabled=false}});
-  window.addEventListener("focus",()=>{if(!IS_CLOUD_MODE){loadStartupStatus();if(loggedIn)checkDesktopUpdate(false)}else if(loggedIn)refresh()});
-  document.addEventListener("visibilitychange",()=>{if(!document.hidden){if(!IS_CLOUD_MODE){loadStartupStatus();if(loggedIn){refresh();checkDesktopUpdate(false)}}else if(loggedIn){refresh();if(!cloudWs||cloudWs.readyState!==WebSocket.OPEN)connectCloudRealtime()}}});
+  function scheduleCloudResumeSync(){
+    if(!IS_CLOUD_MODE||!loggedIn)return;
+    clearTimeout(cloudResumeTimer);
+    cloudResumeTimer=setTimeout(async()=>{
+      if(!loggedIn||document.hidden)return;
+      try{await cloudEnsureSession(false)}catch{}
+      refresh();
+      if(!cloudWs||cloudWs.readyState!==WebSocket.OPEN)connectCloudRealtime();
+    },350);
+  }
+  window.addEventListener("focus",()=>{if(!IS_CLOUD_MODE){loadStartupStatus();if(loggedIn)checkDesktopUpdate(false)}else if(loggedIn)scheduleCloudResumeSync()});
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden){if(!IS_CLOUD_MODE){loadStartupStatus();if(loggedIn){refresh();checkDesktopUpdate(false)}}else if(loggedIn){scheduleCloudResumeSync()}}});
+  window.addEventListener("online",()=>{if(IS_CLOUD_MODE&&loggedIn){$("last-sync").textContent="网络已恢复 · 正在重连";scheduleCloudResumeSync()}});
   setInterval(()=>{if(loggedIn&&!document.hidden&&batches.some(b=>!b.is_complete))refresh()},30*1000);
+  if(IS_CLOUD_MODE){setInterval(()=>{if(!loggedIn||document.hidden)return;const s=cloudLoadSession();if(s&&s.expires_at&&Date.now()/1000>s.expires_at-600){cloudEnsureSession(false).catch(()=>{})}},5*60*1000)}
   let currentOperatorEmail="", savedAccounts=[];
   function renderSavedAccounts(){
     const wrap=$("saved-accounts-wrap"), list=$("saved-accounts-list");
